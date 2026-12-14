@@ -23,6 +23,18 @@ const POINT_COS = Math.cos(12 * Math.PI / 180);
 const HEAD_Y = 0.1;                // head height in body space
 const TAU = Math.PI * 2;
 const PLACE_TIMEOUT = 4;         // s: place anyway if camera pose never looks valid
+// ---- pet tunables ----
+const PET_GRAB_R = 0.12;         // pinch to pet body/head distance to pick it up (scaled with size)
+const PET_HELD_SCALE = 0.6;      // size multiplier while carried
+const PET_SPEED = 0.25;          // m/s wandering speed
+const PET_SEP = 0.35;            // min separation between pets (m)
+const PET_WANDER_R = 1.2;        // wander radius around the user's head (m)
+const FOLLOW_DIST = 2.5;         // horizontal distance at which pets follow the user
+const FOLLOW_TO = 1.2;           // ...and come back to this distance
+const Y_MIN = 0.4, Y_MAX = 2.2, FLOOR = 0.3, CEIL = 2.3;
+const MAX_THROW = 4;             // m/s
+const PET_TOUCH_R = 0.08;        // open-hand fingertip to pet distance for petting
+const PET_TOUCH_V = 0.3;         // fingertip speed (m/s) for petting
 
 export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand) {
   // ---- temporaries (reused, no per-frame allocation) ----
@@ -233,20 +245,24 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     const ring = new THREE.Mesh(gBase, holoMat(h, color, 0.6, false));
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = -0.2;
+    ring.scale.setScalar(0.55);
     h.body.add(ring);
     addRot(h, ring, 'z', 0.6);
     // outer counter-rotating ring, glowing disc and a faint light shaft = energy pedestal
     const ring2 = new THREE.Mesh(gBase2, holoMat(h, color, 0.45, false));
     ring2.rotation.x = -Math.PI / 2;
     ring2.position.y = -0.2;
+    ring2.scale.setScalar(0.5);
     h.body.add(ring2);
     addRot(h, ring2, 'z', -0.9);
     const disc = new THREE.Mesh(gDisc, holoMat(h, color, 0.16, false));
     disc.rotation.x = -Math.PI / 2;
     disc.position.y = -0.203;
+    disc.scale.setScalar(0.5);
     h.body.add(disc);
     const shaft = new THREE.Mesh(gShaft, holoMat(h, color, 0.07, false));
     shaft.position.y = 0.05;
+    shaft.scale.set(0.4, 0.8, 0.4);
     h.body.add(shaft);
   }
   function addTorso(h, color) {
@@ -264,6 +280,7 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
   // the "face": ONE big glowing eye (sclera + iris + dark pupil + catchlights) in front of the head.
   // The ball group squashes in Y to blink / narrow; iris+pupil slide over the sclera surface.
   const EYE_R = 0.038;
+const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
   const EYE_PUPIL_X = [1, 1, 0.55, 1];  // GPT gets a narrower, slit-like pupil
   function addEye(h, color, kind) {
     const R = EYE_R;
@@ -307,6 +324,12 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     ball.add(c1, c2);
     sclera.renderOrder = 1; irisOuter.renderOrder = 2; irisInner.renderOrder = 3;
     pupil.renderOrder = 4; c1.renderOrder = 5; c2.renderOrder = 5;
+    const arc = new THREE.Mesh(gArc, holoMat(h, color.clone().lerp(WHITE, 0.5), 1.0, false));
+    arc.position.set(0, -EYE_R * 0.25, EYE_R * 0.2);
+    arc.visible = false;
+    arc.renderOrder = 6;
+    eye.add(arc);
+    h.eyeArc = arc;
     h.body.add(eye);
     h.eye = eye; h.eyeBall = ball; h.irisG = irisG; h.pupilM = pupil; h.catch1 = c1; h.catch2 = c2;
     h.eyeKind = kind & 3;
@@ -404,10 +427,10 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
 
   // per-AI personality: bob amplitude/frequency, sway, glance rate, jitter (glitchy)
   const PERSONALITY = [
-    { bob: 0.012, bf: 1.0, sway: 0.03, swf: 0.7, glitch: 0 },      // calm, deliberate
-    { bob: 0.020, bf: 1.7, sway: 0.07, swf: 1.3, glitch: 0 },      // playful, swaying
-    { bob: 0.008, bf: 1.2, sway: 0.015, swf: 2.1, glitch: 0.2 },   // precise, tiny ticks
-    { bob: 0.015, bf: 1.4, sway: 0.05, swf: 1.0, glitch: 1.0 },    // jittery, glitchy
+    { bob: 0.012, bf: 1.0, sway: 0.03, swf: 0.7, glitch: 0, spd: 0.9, rest: 3.0 },      // calm, deliberate
+    { bob: 0.020, bf: 1.7, sway: 0.07, swf: 1.3, glitch: 0, spd: 1.2, rest: 1.6 },      // playful, swaying
+    { bob: 0.008, bf: 1.2, sway: 0.015, swf: 2.1, glitch: 0.2, spd: 1.0, rest: 2.6 },   // precise, tiny ticks
+    { bob: 0.015, bf: 1.4, sway: 0.05, swf: 1.0, glitch: 1.0, spd: 1.3, rest: 1.1 },    // jittery, glitchy
   ];
 
   function makeParticles(h, color) {
@@ -455,6 +478,34 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     h.beamP = pg.attributes.position.array; h.beamL = lg.attributes.position.array;
   }
 
+  // ---- sparkle burst (world space, pooled per pet) ----
+  const SPN = 18;
+  function makeSparks(h, color) {
+    const geo = new THREE.BufferGeometry();
+    const pos = new Float32Array(SPN * 3);
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    const m = new THREE.PointsMaterial({
+      color: color.clone().lerp(WHITE, 0.6), size: 0.026, map: glowTex, transparent: true, opacity: 0,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    const p = new THREE.Points(geo, m);
+    p.frustumCulled = false;
+    p.visible = false;
+    scene.add(p);
+    h.spPts = p; h.spP = pos; h.spV = new Float32Array(SPN * 3); h.spT = 0;
+  }
+  function sparkle(h) {
+    const P = h.spP, V = h.spV;
+    for (let k = 0; k < SPN; k++) {
+      const a = Math.random() * TAU, y = Math.random() * 2 - 1, r = Math.sqrt(1 - y * y);
+      const sp = 0.4 + Math.random() * 0.8;
+      V[k * 3] = Math.cos(a) * r * sp; V[k * 3 + 1] = y * sp + 0.2; V[k * 3 + 2] = Math.sin(a) * r * sp;
+      P[k * 3] = h.head.x; P[k * 3 + 1] = h.head.y; P[k * 3 + 2] = h.head.z;
+    }
+    h.spT = 0.9;
+    h.spPts.visible = true;
+  }
+
   // ---- speech bubbles (textures pre-rendered once per message) ----
   const BUB_W = 0.4, BUB_H = 0.2, BUB_LIFE = 3.5;
   const gBubble = new THREE.PlaneGeometry(BUB_W, BUB_H);
@@ -472,6 +523,18 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
   const ACTIVATED = [
     '\u00a1Activado! \u00bfQu\u00e9 necesitas?', '\u00a1Despierto! \u00bfQu\u00e9 buscamos?',
     '\u00a1En l\u00ednea! Dime qu\u00e9 necesitas', '\u00a1Libre al fin! \u00bfQu\u00e9 quieres saber?',
+  ];
+  const HAPPY = [
+    ['\u00a1Jeje, gracias!', '\u00a1Eso me gusta!', '\u00a1Otra vez!'],
+    ['\u00a1Qu\u00e9 rico, jiji!', '\u00a1Me encanta!', '\u00a1Sigue, sigue!'],
+    ['Afecto recibido, gracias', '\u00a1Eso me gusta!', '\u00a1Otra vez, por favor!'],
+    ['\u00a1Jaja, cosquillas!', '\u00a1Eso estuvo bien!', '\u00a1Otra vez!'],
+  ];
+  const PICK = [
+    ['\u00a1Wiii!', '\u00bfA d\u00f3nde vamos?'],
+    ['\u00a1Wiii, volamos!', '\u00a1Arriba! \u00bfY ahora?'],
+    ['\u00bfA d\u00f3nde vamos?', 'Transporte en curso'],
+    ['\u00a1Wiii!', '\u00bfA d\u00f3nde me llevas?'],
   ];
   const VOICE = [[1.0, 1.0], [1.2, 1.05], [0.9, 1.0], [0.7, 0.95]]; // [pitch, rate]
 
@@ -539,6 +602,8 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     const gt = GREETS[k].replace('{n}', h.ai.name || 'IA');
     h.greet = { text: gt, tex: makeBubbleTexture(gt, h.color) };
     h.activated = { text: ACTIVATED[k], tex: makeBubbleTexture(ACTIVATED[k], h.color) };
+    h.happies = HAPPY[k].map((t) => ({ text: t, tex: makeBubbleTexture(t, h.color) }));
+    h.picks = PICK[k].map((t) => ({ text: t, tex: makeBubbleTexture(t, h.color) }));
     const mat = new THREE.MeshBasicMaterial({
       map: null, transparent: true, opacity: 0, depthWrite: false, toneMapped: false,
     });
@@ -632,11 +697,17 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       pPoints: null, pPos: null, pSt: null,
       beamPts: null, beamLine: null, beamP: null, beamL: null,
       shock: null, scan: null,
+      pos: new THREE.Vector3(), vel: new THREE.Vector3(), target: new THREE.Vector3(),
+      restT: 2 + Math.random() * 3, following: false, holder: null, hOff: new THREE.Vector3(),
+      hold: 0, lively: 0, petCd: 0, pickCd: 0, happy: 0, happyEyeT: 0, eyeHap: 0, free: 9,
+      tumX: 0, tumZ: 0, tvx: 0, tvz: 0, spinOff: 0, spinV: 0, prevHX: 0, prevHZ: 0,
+      eyeArc: null, spPts: null, spP: null, spV: null, spT: 0, happies: null, picks: null,
     };
     (builders[i % 4] || builders[0])(h, color);
     addEye(h, color, i % 4);
     makeParticles(h, color);
     makeBeam(h, color);
+    makeSparks(h, color);
     body.scale.setScalar(HOLO_SCALE_DORMANT);
 
     // snap shockwave ring + equip scan ring (not in h.mats: driven manually)
@@ -700,6 +771,10 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       const g = holos[i].group;
       g.position.set(camPos.x + fwd.x * c + rx * s, camPos.y - 0.05, camPos.z + fwd.z * c + rz * s);
       holos[i].baseY = g.position.y;
+      holos[i].pos.copy(g.position);
+      holos[i].target.copy(g.position);
+      holos[i].vel.set(0, 0, 0);
+      holos[i].restT = 2 + Math.random() * 3;
       holos[i].yaw = Math.atan2(camPos.x - g.position.x, camPos.z - g.position.z);
       holos[i].yawInit = true;
       g.rotation.y = holos[i].yaw;
@@ -731,22 +806,179 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
 
   function jointOk(j) { return !!j && j.visible !== false; }
 
-  // fills tTh, tIx, mid, tipPos; returns pinch distance or -1 if untracked
-  function readOtherHand() {
-    tipValid = false;
-    if (!otherHand || otherHand.visible === false) return -1;
-    const J = otherHand.joints;
-    if (!J) return -1;
+  // ---- per-hand state (pinch point, fingertip speeds, pinch-point history for throws) ----
+  const HMASK = 15;
+  function makeHS(hand) {
+    return {
+      hand, th: new THREE.Vector3(), ix: new THREE.Vector3(), md: new THREE.Vector3(), mid: new THREE.Vector3(),
+      ixPrev: new THREE.Vector3(), mdPrev: new THREE.Vector3(), hasPrev: false, hasMdPrev: false,
+      valid: false, mdOk: false, spI: 0, spM: 0, pinching: false, lost: 0, heldPet: null,
+      hist: new Float32Array((HMASK + 1) * 4), hI: 0, hN: 0,
+    };
+  }
+  const HS_O = makeHS(otherHand);
+  const HS_G = makeHS(gauntletHand);
+  let clock = 0;
+
+  // fills hs.th/ix/md/mid + tip speeds; returns pinch distance or -1 if untracked
+  function readHandState(hs, dt) {
+    hs.valid = false; hs.mdOk = false;
+    const H = hs.hand;
+    if (!H || H.visible === false || !H.joints) { hs.hasPrev = hs.hasMdPrev = false; return -1; }
+    const J = H.joints;
     const th = J['thumb-tip'], ix = J['index-finger-tip'];
-    if (!jointOk(th) || !jointOk(ix)) return -1;
-    th.getWorldPosition(tTh);
-    ix.getWorldPosition(tIx);
-    if (!isFinite(tTh.x + tTh.y + tTh.z + tIx.x + tIx.y + tIx.z)) return -1;
-    if (tTh.lengthSq() < 1e-10 && tIx.lengthSq() < 1e-10) return -1; // untracked at origin
-    mid.addVectors(tTh, tIx).multiplyScalar(0.5);
-    tipPos.copy(tIx);
+    if (!jointOk(th) || !jointOk(ix)) { hs.hasPrev = hs.hasMdPrev = false; return -1; }
+    th.getWorldPosition(hs.th);
+    ix.getWorldPosition(hs.ix);
+    if (!isFinite(hs.th.x + hs.th.y + hs.th.z + hs.ix.x + hs.ix.y + hs.ix.z) ||
+        (hs.th.lengthSq() < 1e-10 && hs.ix.lengthSq() < 1e-10)) { hs.hasPrev = hs.hasMdPrev = false; return -1; }
+    hs.mid.addVectors(hs.th, hs.ix).multiplyScalar(0.5);
+    const md = J['middle-finger-tip'];
+    if (jointOk(md)) {
+      md.getWorldPosition(hs.md);
+      hs.mdOk = isFinite(hs.md.x + hs.md.y + hs.md.z) && hs.md.lengthSq() > 1e-10;
+    }
+    if (hs.hasPrev && dt > 0) hs.spI += (hs.ix.distanceTo(hs.ixPrev) / dt - hs.spI) * 0.6; else hs.spI = 0;
+    if (hs.mdOk && hs.hasMdPrev && dt > 0) hs.spM += (hs.md.distanceTo(hs.mdPrev) / dt - hs.spM) * 0.6; else hs.spM = 0;
+    hs.ixPrev.copy(hs.ix); hs.hasPrev = true;
+    if (hs.mdOk) { hs.mdPrev.copy(hs.md); hs.hasMdPrev = true; } else hs.hasMdPrev = false;
+    hs.valid = true;
+    // history of the pinch point
+    const o = hs.hI * 4;
+    hs.hist[o] = clock; hs.hist[o + 1] = hs.mid.x; hs.hist[o + 2] = hs.mid.y; hs.hist[o + 3] = hs.mid.z;
+    hs.hI = (hs.hI + 1) & HMASK;
+    if (hs.hN <= HMASK) hs.hN++;
+    return hs.th.distanceTo(hs.ix);
+  }
+
+  // pinch point velocity over the last ~100 ms (writes into out)
+  function handVel(hs, out) {
+    out.set(0, 0, 0);
+    if (hs.hN < 2) return;
+    const n = (hs.hI + HMASK) & HMASK;
+    const tN = hs.hist[n * 4];
+    let best = -1;
+    for (let k = 1; k < hs.hN; k++) {
+      const idx = (hs.hI + HMASK - k) & HMASK;
+      if (tN - hs.hist[idx * 4] > 0.11) break;
+      best = idx;
+    }
+    if (best < 0) return;
+    const span = tN - hs.hist[best * 4];
+    if (span < 0.03) return;
+    out.set(hs.hist[n * 4 + 1] - hs.hist[best * 4 + 1], hs.hist[n * 4 + 2] - hs.hist[best * 4 + 2],
+            hs.hist[n * 4 + 3] - hs.hist[best * 4 + 3]).multiplyScalar(1 / span);
+  }
+
+  // fills mid, tipPos; returns pinch distance or -1 if untracked
+  function readOtherHand(dt) {
+    tipValid = false;
+    const d = readHandState(HS_O, dt);
+    if (d < 0) return -1;
+    mid.copy(HS_O.mid);
+    tipPos.copy(HS_O.ix);
     tipValid = true;
-    return tTh.distanceTo(tIx);
+    return d;
+  }
+
+  // ---- pets: grab / release / petting ----
+  const tmpV = new THREE.Vector3();
+  const HOLD_REST = new THREE.Vector3(0, -0.03, 0);
+
+  function petDist(h, p) { // distance from point p to the pet's head / body centre / lower body
+    const g = h.group.position, sc = h.scale;
+    const dx = p.x - g.x, dz = p.z - g.z;
+    const dxz = dx * dx + dz * dz;
+    let best = 1e9;
+    for (let k = 0; k < 3; k++) {
+      const dy = p.y - (g.y + (k === 0 ? HEAD_Y : (k === 1 ? 0.02 : -0.1)) * sc);
+      const d2 = dxz + dy * dy;
+      if (d2 < best) best = d2;
+    }
+    return Math.sqrt(best);
+  }
+
+  function petReady(h) { return h.group.visible && !h.holder && !(h.waking && h.wakeT < 0.9); }
+
+  function grabPet(hs) {
+    let best = null, bestR = 1;
+    for (let i = 0; i < holos.length; i++) {
+      const h = holos[i];
+      if (!petReady(h)) continue;
+      const r = PET_GRAB_R * Math.max(0.8, h.scale / 1.2);
+      const q = petDist(h, hs.mid) / r;
+      if (q < bestR) { bestR = q; best = h; }
+    }
+    if (!best) return;
+    best.holder = hs;
+    hs.heldPet = best;
+    best.hOff.subVectors(best.pos, hs.mid);
+    if (best.hOff.length() > 0.2) best.hOff.setLength(0.2);
+    best.vel.set(0, 0, 0);
+    best.following = false;
+    best.burst = Math.max(best.burst, 0.2);
+    play('pluck', { index: best.index, id: best.ai.id, color: best.ai.color, soft: true });
+    if (best.pickCd <= 0 && Math.random() < 0.5 && best.picks) {
+      best.pickCd = 8;
+      say(best.index, best.picks[Math.floor(Math.random() * best.picks.length)]);
+    }
+  }
+
+  function releasePet(hs, lostTrack) {
+    const h = hs.heldPet;
+    hs.heldPet = null;
+    if (!h) return;
+    h.holder = null;
+    if (lostTrack) tmpV.set(0, 0, 0); else handVel(hs, tmpV);
+    const sp = tmpV.length();
+    if (sp > MAX_THROW) tmpV.multiplyScalar(MAX_THROW / sp);
+    h.vel.copy(tmpV);
+    h.free = 0;
+    h.petCd = Math.max(h.petCd, 0.6);
+    const k = Math.min(sp, MAX_THROW);
+    h.tvx = (Math.random() - 0.5) * 2 * (1.5 + k * 1.3);
+    h.tvz = (Math.random() - 0.5) * 2 * (1.5 + k * 1.3);
+    h.spinV = (Math.random() - 0.5) * 2 * (2 + k * 2.5);
+    h.target.copy(h.pos);
+    h.target.y = Math.min(1.9, Math.max(0.8, h.target.y));
+    h.restT = 1.2 + Math.random() * 1.5;
+  }
+
+  function petReact(h) {
+    h.petCd = 3;
+    h.happy = 1;
+    h.happyEyeT = 1.1;
+    h.vel.y += 0.7;
+    h.spinV += (Math.random() < 0.5 ? -1 : 1) * 7;
+    h.tvz += (Math.random() - 0.5) * 6;
+    h.burst = Math.max(h.burst, 0.35);
+    sparkle(h);
+    play('pluck', { index: h.index, id: h.ai.id, color: h.ai.color, soft: true });
+    if (h.happies) say(h.index, h.happies[Math.floor(Math.random() * h.happies.length)]);
+  }
+
+  function updatePetting(hs) {
+    if (!hs.valid || hs.pinching || hs.heldPet) return;
+    const sp = hs.mdOk && hs.spM > hs.spI ? hs.spM : hs.spI;
+    if (sp < PET_TOUCH_V) return;
+    for (let i = 0; i < holos.length; i++) {
+      const h = holos[i];
+      if (h.petCd > 0 || !petReady(h)) continue;
+      if (petDist(h, hs.ix) < PET_TOUCH_R || (hs.mdOk && petDist(h, hs.md) < PET_TOUCH_R)) petReact(h);
+    }
+  }
+
+  function updateGauntletPinch(dt) {
+    const hs = HS_G;
+    const d = readHandState(hs, dt);
+    if (d >= 0) {
+      hs.lost = 0;
+      if (!hs.pinching && d < PINCH_ON) { hs.pinching = true; grabPet(hs); }
+      else if (hs.pinching && d > PINCH_OFF) { hs.pinching = false; releasePet(hs, false); }
+    } else if (hs.heldPet) {
+      hs.lost += dt;
+      if (hs.lost > LOST_GRACE) { hs.pinching = false; releasePet(hs, true); }
+    } else hs.pinching = false;
   }
 
   function isOut(c) { return c.state !== 'seated'; }
@@ -792,17 +1024,21 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
   }
 
   function updateInteraction(dt) {
-    const d = readOtherHand();
+    const d = readOtherHand(dt);
+    const wasPinch = pinching;
     if (d >= 0) {
       lostTimer = 0;
       if (!pinching && d < PINCH_ON) { pinching = true; tryGrab(); }
       else if (pinching && d > PINCH_OFF) { pinching = false; releaseHeld(); }
-    } else if (held) {
+    } else if (held || HS_O.heldPet) {
       lostTimer += dt;
       if (lostTimer > LOST_GRACE) { pinching = false; releaseHeld(); }
     } else {
       pinching = false;
     }
+    HS_O.pinching = pinching;
+    if (!wasPinch && pinching && !held) grabPet(HS_O);   // cores keep priority
+    if (HS_O.heldPet && !pinching) releasePet(HS_O, d < 0);
 
     // touch flash on seated cores with the index tip
     if (tipValid && !pinching) {
@@ -913,6 +1149,129 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
 
   function wrapAngle(a) { return Math.atan2(Math.sin(a), Math.cos(a)); }
 
+  // ---- pet motion: carried / thrown / wandering ----
+  const tmpD = new THREE.Vector3();
+  const tmpC = new THREE.Vector3();
+
+  function pickTarget(h, i) {
+    let bestScore = -1;
+    for (let t = 0; t < 3; t++) {
+      const a = Math.random() * TAU, r = 0.6 + Math.random() * (PET_WANDER_R - 0.6);
+      tmpC.set(camPos.x + Math.cos(a) * r, 1.0 + Math.random() * 0.7, camPos.z + Math.sin(a) * r);
+      let md = 9;
+      for (let j = 0; j < holos.length; j++) {
+        if (j === i) continue;
+        const o = holos[j];
+        const d1 = tmpC.distanceTo(o.target), d2 = tmpC.distanceTo(o.pos);
+        if (d1 < md) md = d1;
+        if (d2 < md) md = d2;
+      }
+      if (md > bestScore) { bestScore = md; h.target.copy(tmpC); }
+    }
+    h.restT = h.pers.rest * (0.6 + Math.random() * 0.8) * (1 - 0.5 * h.lively);
+  }
+
+  function stepPet(h, i, dt, time, camOk, kAct) {
+    const pos = h.pos, vel = h.vel, g = h.group;
+    h.hold += ((h.holder ? 1 : 0) - h.hold) * (1 - Math.exp(-10 * dt));
+    h.lively += ((h.out ? 1 : 0) - h.lively) * kAct;
+    if (h.petCd > 0) h.petCd -= dt;
+    if (h.pickCd > 0) h.pickCd -= dt;
+    if (h.happy > 0) h.happy = Math.max(0, h.happy - dt / 1.6);
+    if (h.happyEyeT > 0) h.happyEyeT -= dt;
+    const ox = pos.x, oz = pos.z;
+
+    if (h.holder) {
+      const hs = h.holder;
+      h.hOff.lerp(HOLD_REST, 1 - Math.exp(-6 * dt));
+      tmpD.copy(hs.mid).add(h.hOff);
+      pos.lerp(tmpD, 1 - Math.exp(-18 * dt));
+      vel.set(0, 0, 0);
+      h.free = 0;
+      // swing a little against the carrying motion
+      const k = 1 / dt;
+      h.tvz += -(pos.x - ox) * k * 3 * dt;
+      h.tvx += (pos.z - oz) * k * 3 * dt;
+    } else {
+      h.free += dt;
+      if (camOk) {
+        const hx = camPos.x - pos.x, hz = camPos.z - pos.z;
+        const hd = Math.sqrt(hx * hx + hz * hz);
+        if (!h.following && hd > FOLLOW_DIST) h.following = true;
+        else if (h.following && hd < FOLLOW_TO + 0.5) { h.following = false; pickTarget(h, i); }
+        if (h.following) {
+          const a = Math.atan2(-hz, -hx) + (i - (holos.length - 1) / 2) * 0.3;
+          h.target.set(camPos.x + Math.cos(a) * FOLLOW_TO, 1.3, camPos.z + Math.sin(a) * FOLLOW_TO);
+        } else {
+          tmpD.subVectors(h.target, pos);
+          if (tmpD.lengthSq() < 0.01) {
+            h.restT -= dt;
+            if (h.restT <= 0) pickTarget(h, i);
+          }
+        }
+        // desired velocity
+        tmpD.subVectors(h.target, pos);
+        const dist = tmpD.length();
+        let speed = PET_SPEED * h.pers.spd * (1 + 0.9 * h.lively);
+        if (h.following) speed = Math.min(1.6, Math.max(speed, 0.5 + 0.35 * (hd - FOLLOW_TO)));
+        const vm = Math.min(speed, dist * 0.9);
+        if (dist > 1e-4) tmpD.multiplyScalar(vm / dist); else tmpD.set(0, 0, 0);
+        tmpD.y += Math.sin(time * 5 + i * 1.7) * 0.12 * h.lively;
+        // separation from the other pets and from the user's head
+        for (let j = 0; j < holos.length; j++) {
+          if (j === i) continue;
+          const o = holos[j];
+          let dx = pos.x - o.pos.x, dy = pos.y - o.pos.y, dz = pos.z - o.pos.z;
+          const dd = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (dd < PET_SEP) {
+            if (dd < 1e-4) { dx = (i - j) * 0.01; dz = 0.01; dy = 0; }
+            const f = (PET_SEP - dd) / PET_SEP * 0.5 / (dd < 1e-4 ? 0.01 : dd);
+            tmpD.x += dx * f; tmpD.y += dy * f * 0.5; tmpD.z += dz * f;
+          }
+        }
+        if (hd < 0.6 && hd > 1e-4) {
+          const f = (0.6 - hd) * 1.5 / hd;
+          tmpD.x -= hx * f; tmpD.z -= hz * f;
+        }
+        const u = Math.min(1, h.free / 1.2);
+        const rate = 1.1 + 3.4 * u * u * (3 - 2 * u);
+        const kv = 1 - Math.exp(-rate * dt);
+        vel.x += (tmpD.x - vel.x) * kv;
+        vel.y += (tmpD.y - vel.y) * kv;
+        vel.z += (tmpD.z - vel.z) * kv;
+      } else {
+        vel.multiplyScalar(Math.exp(-2 * dt));
+      }
+      // soft limits
+      if (pos.y > Y_MAX) vel.y -= (pos.y - Y_MAX) * 30 * dt;
+      else if (pos.y < Y_MIN) vel.y += (Y_MIN - pos.y) * 30 * dt;
+      pos.x += vel.x * dt; pos.y += vel.y * dt; pos.z += vel.z * dt;
+      if (pos.y < FLOOR) {
+        pos.y = FLOOR; if (vel.y < 0) { vel.y = -vel.y * 0.45; h.tvx += (Math.random() - 0.5) * 3; }
+      } else if (pos.y > CEIL) {
+        pos.y = CEIL; if (vel.y > 0) { vel.y = -vel.y * 0.45; h.tvz += (Math.random() - 0.5) * 3; }
+      }
+    }
+    // tumble spring (wobbles after a throw, then settles) + spin
+    h.tvx += (-h.tumX * 14 - h.tvx * 2.4) * dt;
+    h.tvz += (-h.tumZ * 14 - h.tvz * 2.4) * dt;
+    h.tumX += h.tvx * dt; h.tumZ += h.tvz * dt;
+    h.spinOff = wrapAngle(h.spinOff);
+    h.spinV += (-h.spinOff * 3 - h.spinV * 1.8) * dt;
+    h.spinOff += h.spinV * dt;
+    h.baseY = pos.y;
+    g.position.x = pos.x; g.position.z = pos.z; g.position.y = pos.y;
+  }
+
+  function updateSparks(h, dt) {
+    if (h.spT <= 0) { if (h.spPts.visible) h.spPts.visible = false; return; }
+    h.spT -= dt;
+    const P = h.spP, V = h.spV, dr = Math.exp(-2.5 * dt);
+    for (let k = 0; k < SPN * 3; k++) { P[k] += V[k] * dt; V[k] *= dr; }
+    h.spPts.geometry.attributes.position.needsUpdate = true;
+    h.spPts.material.opacity = Math.max(0, Math.min(1, h.spT / 0.5));
+  }
+
   function updateHolos(dt, time, camera) {
     if (!placed) return;
     if (camera) camera.getWorldPosition(camPos);
@@ -971,6 +1330,9 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
         wakeActive = true;
       }
 
+      stepPet(h, i, dt, time, camOk, kAct);
+      updateSparks(h, dt);
+
       // ---- smoothed reactions ----
       let proxT = 0, dist = 9;
       h.head.set(g.position.x, g.position.y + HEAD_Y * h.scale, g.position.z);
@@ -992,7 +1354,7 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       const prox = h.prox, sel = h.sel, charge = h.charge, burst = h.burst;
 
       const inten = (0.3 + 0.7 * act + 0.6 * flash + 0.8 * surge + 0.5 * prox + 0.6 * sel +
-                     0.7 * charge + 1.0 * h.flare + 0.8 * burst) * wakeMul;
+                     0.7 * charge + 1.0 * h.flare + 0.8 * burst + 0.3 * h.hold + 0.6 * h.happy) * wakeMul;
       for (let k = 0; k < h.mats.length; k++) {
         const e = h.mats[k];
         e.m.opacity = Math.min(1, e.base * inten);
@@ -1001,8 +1363,8 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       // ---- scale: breathing, crouch when charging, swell when excited ----
       const breathe = 1 + 0.025 * Math.sin(time * 1.6 * P.bf + i * 2.1);
       const sc = (HOLO_SCALE_DORMANT + (HOLO_SCALE_ACTIVE - HOLO_SCALE_DORMANT) * act) *
-                 (1 + 0.2 * flash + 0.25 * surge + 0.1 * prox + 0.25 * h.flare + 0.2 * burst) *
-                 (1 - 0.16 * charge) * breathe;
+                 (1 + 0.2 * flash + 0.25 * surge + 0.1 * prox + 0.25 * h.flare + 0.2 * burst + 0.1 * h.happy) *
+                 (1 - 0.16 * charge) * (1 - (1 - PET_HELD_SCALE) * h.hold) * breathe;
       h.scale = sc;
       let sy = sc * (1 - 0.14 * charge);
       let by = 0;
@@ -1024,7 +1386,7 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       } else if (h.scan.visible) h.scan.visible = false;
 
       // ---- rotations of parts ----
-      const spin = (0.25 + 2.2 * act + 3 * surge + 1.6 * prox + 1.2 * sel + 3 * charge + 4 * burst) * dt;
+      const spin = (0.25 + 2.2 * act + 3 * surge + 1.6 * prox + 1.2 * sel + 3 * charge + 4 * burst + 2 * h.lively + 3 * h.happy + 1.5 * h.hold) * dt;
       for (let k = 0; k < h.rot.length; k++) {
         const r = h.rot[k];
         r.o.rotation[r.ax] += r.s * spin;
@@ -1042,7 +1404,7 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       if (camOk) {
         if (!h.yawInit) { h.yaw = camYaw; h.yawInit = true; }
         h.yaw += wrapAngle(tgtYaw - h.yaw) * (1 - Math.exp(-(4 + 6 * prox) * dt));
-        g.rotation.y = h.yaw;
+        g.rotation.y = h.yaw + h.spinOff;
       }
 
       // ---- personality motion + lean toward the hand ----
@@ -1052,17 +1414,18 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
         if (h.glitchT < 0) { h.glitchT = (0.8 + Math.random() * 2.5) / (0.6 + P.glitch); h.glitchX = (Math.random() - 0.5) * 0.05 * P.glitch; h.glitchY = 0.12; }
         if (h.glitchY > 0) { h.glitchY -= dt; gl = h.glitchX; } else h.glitchX = 0;
       }
-      g.position.y = h.baseY + Math.sin(time * 1.1 * P.bf + i * 1.3) * P.bob * (0.4 + act + 0.5 * prox);
+      g.position.y = h.pos.y + Math.sin(time * 1.1 * P.bf + i * 1.3) * P.bob * (0.4 + act + 0.5 * prox + h.lively);
       // direction to target in group-local space
       const dx = tx - g.position.x, dy = ty - h.head.y, dz = tz - g.position.z;
-      const cy = Math.cos(h.yaw), sny = Math.sin(h.yaw);
+      const cy = Math.cos(h.yaw + h.spinOff), sny = Math.sin(h.yaw + h.spinOff);
       let lx = dx * cy - dz * sny, lz = dx * sny + dz * cy, ly = dy;
       const ll = Math.sqrt(lx * lx + ly * ly + lz * lz) || 1;
       lx /= ll; ly /= ll; lz /= ll;
       const hl = Math.sqrt(lx * lx + lz * lz) || 1;
       const lean = 0.32 * prox * (1 - 0.5 * charge);
-      h.body.rotation.x = lean * (lz / hl) + 0.04 * Math.sin(time * P.swf * 0.8 + i) + 0.1 * charge;
-      h.body.rotation.z = -lean * (lx / hl) + P.sway * Math.sin(time * P.swf + i * 1.9) + gl;
+      h.body.rotation.x = lean * (lz / hl) + 0.04 * Math.sin(time * P.swf * 0.8 + i) + 0.1 * charge + h.tumX;
+      h.body.rotation.z = -lean * (lx / hl) + P.sway * Math.sin(time * P.swf + i * 1.9) + gl + h.tumZ +
+                           0.16 * h.happy * Math.sin(time * 22);
       // attraction vector for pedestal particles toward the gauntlet (body-local, horizontal)
       h.ax = (lx / hl) * 0.3; h.az = (lz / hl) * 0.3;
 
@@ -1097,6 +1460,10 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
         h.openV += (lidT - h.openV) * kFast;
         const sy2 = h.openV * bl;
         h.eyeBall.scale.set(1 + 0.04 * sel, sy2 < 0.06 ? 0.06 : sy2, 1);
+        h.eyeHap += ((h.happyEyeT > 0 ? 1 : 0) - h.eyeHap) * kFast;
+        const hap = h.eyeHap > 0.5;
+        if (h.eyeBall.visible === hap) h.eyeBall.visible = !hap;
+        if (h.eyeArc.visible !== hap) h.eyeArc.visible = hap;
       }
 
       // ---- pedestal particles (rise; pulled toward the gauntlet on fist; burst on snap) ----
@@ -1208,7 +1575,11 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     if (dt > 0.1) dt = 0.1;
     if (!placed && camera) tryPlace(camera, dt);
     if (surge > 0) surge = Math.max(0, surge - dt * 0.7);
+    clock += dt;
     updateInteraction(dt);
+    updateGauntletPinch(dt);
+    updatePetting(HS_O);
+    updatePetting(HS_G);
     updateCores(dt, time);
     updateHolos(dt, time, camera);
   }
@@ -1241,5 +1612,5 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     }
   }
 
-  return { update, triggerAll, react, setVoice, cores, holograms: holos };
+  return { update, triggerAll, react, setVoice, cores, holograms: holos, pets: holos };
 }

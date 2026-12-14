@@ -13,4 +13,6 @@ Controles:
 - Cierra el puño izquierdo: rayos y los hologramas se cargan de energía.
 - Al ponerte el guantelete (cuando el Quest detecta tu mano): tormenta de rayos y los hologramas despiertan.
 - Apunta con el índice a un holograma para seleccionarlo; acércale la mano y reacciona.
-- En PC (vista previa): arrastra para girar; S = chasquido, F = puño, E = ponerse el guantelete.
+- Los hologramas son mascotas: pellízcalos para agarrarlos, muévelos o lánzalos; acarícialos pasando la mano.
+- Al ponerte el guantelete la realidad se fragmenta y ves el universo, sobre todo en el techo.
+- En PC (vista previa): arrastra para girar; S = chasquido, F = puño, E = ponerse el guantelete, U = romper la realidad.
