@@ -116,7 +116,7 @@ function buildCells(rand, count) {
       const nx = s[0] - sj[0], ny = s[1] - sj[1], nz = s[2] - sj[2], nl = Math.hypot(nx, ny, nz) || 1;
       poly = clipPoly(poly, nx / nl, ny / nl, nz / nl, j);
     }
-    const cell = { valid: false, dirs: [], labels: [], cy: 0, missing: false, frag: false };
+    const cell = { valid: false, dirs: [], labels: [], cy: 0, cx: 0, cz: 0, seed: s, missing: false, frag: false };
     if (poly.length >= 3) {
       let cx = 0, cy = 0, cz = 0;
       for (const p of poly) {
@@ -125,7 +125,7 @@ function buildCells(rand, count) {
         cx += p.x / l; cy += p.y / l; cz += p.z / l;
       }
       const l = Math.hypot(cx, cy, cz) || 1;
-      cell.cy = cy / l;
+      cell.cy = cy / l; cell.cx = cx / l; cell.cz = cz / l;
       if (cell.cy > -0.02) cell.valid = true;
     }
     cells.push(cell);
@@ -135,7 +135,7 @@ function buildCells(rand, count) {
 
 /* ================================================================== main */
 export function createUniverse(scene, renderer, opts = {}) {
-  const o = Object.assign({ autoOpen: false, ceilingHeight: 2.45, seed: 1337, radius: 2.6, baseHeight: 1.4, cells: 150, fragmentation: 1, maxFragments: 28 }, opts);
+  const o = Object.assign({ autoOpen: false, ceilingHeight: 2.45, seed: 1337, radius: 2.6, baseHeight: 0.7, cells: 190, fragmentation: 1, maxFragments: 28 }, opts);
   const rand = mulberry32(o.seed);
   const uTime = { value: 0 };   // free-running clock
   const uOT = { value: 0 };     // seconds since open()
@@ -160,22 +160,51 @@ export function createUniverse(scene, renderer, opts = {}) {
     const c = cells[i];
     c.rank = rand();
     c.dist = Math.acos(clamp(c.cy, -1, 1)) / (Math.PI / 2);          // 0 zenith .. 1 horizon
-    c.tCrack = 0.05 + 2.6 * Math.pow(Math.max(c.dist, 0), 0.9) + rand() * 0.25;
-    c.tDrop = c.tCrack + 0.9 + rand() * 0.9;
+    c.r1 = rand(); c.r2 = rand(); c.r3 = rand();
+    c.tCrack = 0; c.tDrop = 0; c.win = false; c.prot = false;
     let ax = rand() - 0.5, ay = rand() - 0.5, az = rand() - 0.5; const al = Math.hypot(ax, ay, az) || 1;
     c.axis = [ax / al, ay / al, az / al];
     c.rate = (0.3 + rand() * 0.8) * (rand() < 0.5 ? -1 : 1);
     c.fOut = rand() < 0.6; c.fAmp = rand(); c.fTan = rand() - 0.5; c.fPh = rand() * 6.28; c.fPick = rand();
   }
 
+  /* ---- big planet geometry (seen from the eye at open time) */
+  const EYE = 1.6, BIG_D = 35, BIG_R = 12, BIG_EL = 8;           // eye height, distance, radius, elevation (deg)
+  const BIG_ANG = Math.asin(BIG_R / BIG_D) * 180 / Math.PI;       // ~20 deg half-width
+  // gap lobes (u = azimuth offset, v = elevation offset from planet centre, deg; radius deg) - one big irregular window
+  const LOBES = [[-5, 3, 13.5], [10, -6, 7.5], [-17, 9, 6.5], [3, 14, 6]];
+
   function classify() {
     let frags = 0;
     for (let i = 0; i < cells.length; i++) {
       const c = cells[i];
-      const p = 0.07 + 0.6 * smooth(0.2, 0.7, c.cy);
-      c.missing = c.valid && c.rank < p * level;
-      c.frag = false;
-      if (c.missing && frags < o.maxFragments && c.fPick < 0.55) { c.frag = true; frags++; }
+      c.missing = false; c.frag = false;
+      if (!c.valid) continue;
+      // surface centroid -> weighting by azimuth (front = -Z) and height; angles as seen from the eye
+      let sx = 0, sy = 0, sz = 0;
+      for (let k = 0; k < c.dirs.length; k++) { const q = S(c.dirs[k]); sx += q[0]; sy += q[1]; sz += q[2]; }
+      const m = c.dirs.length; sx /= m; sy /= m; sz /= m;
+      const hl = Math.hypot(sx, sz) || 1e-6;
+      const hz = sz / hl;
+      const wAz = smooth(-0.75, 0.1, -hz);                                   // 0 behind .. 1 front/sides
+      const wEl = smooth(0.6, 1.0, sy) * (1 - smooth(2.0, 2.4, sy));          // eye-level band
+      const pWall = 0.06 + 0.52 * wAz * wEl;
+      const pCeil = 0.06 + 0.6 * smooth(1.8, 2.35, sy);
+      const p = Math.max(pWall, pCeil);
+      const u = Math.atan2(sx, -sz) * 57.29578, v = Math.atan2(sy - EYE, hl) * 57.29578 - BIG_EL;
+      let win = false;
+      for (let k = 0; k < LOBES.length; k++) if (Math.hypot(u - LOBES[k][0], v - LOBES[k][1]) < LOBES[k][2]) { win = true; break; }
+      c.win = win; c.prot = !win && Math.hypot(u, v) < BIG_ANG + 2;
+      // timeline: ceiling first, walls 2.5-5 s, planet window last
+      const wk = smooth(0.45, 0.7, c.dist);
+      const ceilT = 0.05 + 2.4 * Math.pow(Math.max(c.dist, 0), 1.1);
+      const wallT = 2.5 + 2.2 * c.r1;
+      c.tCrack = win ? 4.4 + 0.6 * c.r2 : lerp(ceilT, wallT, wk) + c.r2 * 0.2;
+      c.tDrop = c.tCrack + 0.9 + c.r3 * 0.9;
+      let miss = c.rank < p * level;
+      if (win && level > 0.3) miss = true; else if (c.prot) miss = false;
+      c.missing = miss;
+      if (miss && frags < o.maxFragments && c.fPick < 0.55) { c.frag = true; frags++; }
     }
   }
 
@@ -547,6 +576,81 @@ export function createUniverse(scene, renderer, opts = {}) {
     polar(215, 28, 12, rock.position); space.add(rock); planets.push({ mesh: rock, spin: 0.05 });
   }
 
+  // big hero planet: fixed in front (-Z) of the user, NOT inside the rotating `space` group
+  const uBig = { value: 0 };
+  const bigG = new THREE.Group();
+  const bigPlanet = (() => {
+    const mat = stencilTest(new THREE.ShaderMaterial({
+      uniforms: { uTime, uBig, uSun: { value: new THREE.Vector3(0.75, 0.35, 0.6).normalize() } },
+      vertexShader: /* glsl */`
+        varying vec3 vL; varying vec3 vN; varying vec3 vW;
+        void main(){
+          vL = position; vN = normalize(mat3(modelMatrix) * normal);
+          vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz;
+          gl_Position = projectionMatrix * viewMatrix * w;
+        }`,
+      fragmentShader: NOISE_GLSL + /* glsl */`
+        uniform float uTime, uBig; uniform vec3 uSun;
+        varying vec3 vL; varying vec3 vN; varying vec3 vW;
+        void main(){
+          vec3 p = normalize(vL); vec3 N = normalize(vN); vec3 V = normalize(cameraPosition - vW);
+          float n = fbm4(p * 2.6 + 4.0);
+          float land = smoothstep(0.50, 0.55, n);
+          vec3 ocean = mix(vec3(0.03, 0.10, 0.30), vec3(0.08, 0.30, 0.55), smoothstep(0.2, 0.5, n));
+          vec3 lnd = mix(vec3(0.55, 0.36, 0.20), vec3(0.88, 0.74, 0.50), smoothstep(0.55, 0.75, n));
+          vec3 base = mix(ocean, lnd, land);
+          float lat = p.y;
+          float b = sin((lat + (n - 0.5) * 0.5) * 22.0 + uTime * 0.04) * 0.5 + 0.5;
+          float cl = smoothstep(0.45, 0.85, b) * (0.35 + 0.65 * vnoise(p * 9.0 + vec3(uTime * 0.03, 0.0, 0.0)));
+          base = mix(base, vec3(0.95, 0.92, 1.0), cl * 0.65);
+          base = mix(base, vec3(0.95), smoothstep(0.86, 0.97, abs(lat)) * 0.8);
+          float d = max(dot(N, uSun), 0.0);
+          vec3 col = base * (0.05 + 0.95 * smoothstep(0.0, 0.7, d));
+          float fr = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+          col += vec3(0.30, 0.60, 1.0) * fr * (0.15 + 1.0 * d);
+          gl_FragColor = vec4(col, uBig);
+        }`,
+      transparent: true, depthWrite: true,
+    }));
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(BIG_R, 64, 40), mat);
+    mesh.renderOrder = -4; mesh.frustumCulled = false;
+    const halo = new THREE.Mesh(new THREE.SphereGeometry(BIG_R * 1.08, 48, 28), stencilTest(new THREE.ShaderMaterial({
+      uniforms: { uBig },
+      vertexShader: /* glsl */`
+        varying vec3 vN; varying vec3 vW;
+        void main(){ vN = normalize(mat3(modelMatrix) * normal); vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+      fragmentShader: /* glsl */`
+        uniform float uBig; varying vec3 vN; varying vec3 vW;
+        void main(){
+          float k = abs(dot(normalize(vN), normalize(cameraPosition - vW)));
+          float a = pow(smoothstep(0.0, 0.38, k), 2.0) * 0.75 * uBig;
+          gl_FragColor = vec4(vec3(0.35, 0.65, 1.0) * a, a);
+        }`,
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.BackSide,
+    })));
+    halo.renderOrder = -3; halo.frustumCulled = false;
+    const ring = new THREE.Mesh(new THREE.RingGeometry(BIG_R * 1.28, BIG_R * 1.6, 96, 1), stencilTest(new THREE.ShaderMaterial({
+      uniforms: { uBig, uIn: { value: BIG_R * 1.28 }, uOut: { value: BIG_R * 1.6 } },
+      vertexShader: /* glsl */`varying vec2 vP; void main(){ vP = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: /* glsl */`
+        uniform float uBig, uIn, uOut; varying vec2 vP;
+        void main(){
+          float r = (length(vP) - uIn) / (uOut - uIn);
+          float band = 0.5 + 0.5 * sin(r * 55.0) * sin(r * 17.0 + 1.0);
+          float a = smoothstep(0.0, 0.1, r) * (1.0 - smoothstep(0.88, 1.0, r)) * (0.25 + 0.6 * band) * 0.8 * uBig;
+          gl_FragColor = vec4(mix(vec3(0.55, 0.5, 0.6), vec3(0.95, 0.9, 0.85), band), a);
+        }`,
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    })));
+    ring.rotation.x = -Math.PI / 2 + 0.5; ring.renderOrder = -2; ring.frustumCulled = false;
+    bigG.add(mesh, halo, ring);
+    bigG.rotation.z = 0.28;
+    const el = BIG_EL * Math.PI / 180;
+    bigG.position.set(0, EYE + Math.sin(el) * BIG_D, -Math.cos(el) * BIG_D);
+    root.add(bigG);
+    return mesh;
+  })();
+
   // galaxy sprite
   let galaxy;
   {
@@ -654,6 +758,37 @@ export function createUniverse(scene, renderer, opts = {}) {
       group.visible = true;
     },
     get isOpen() { return opened; },
+    // diagnostic: fraction of the big planet's disc (seen from the eye) revealed by missing cells
+    revealStats() {
+      let hit = 0, tot = 0;
+      for (let a = 0; a < 24; a++) for (let rr = 1; rr <= 8; rr++) {
+        const ang = (a / 24) * Math.PI * 2, rad = Math.sqrt((rr - 0.5) / 8) * BIG_ANG;
+        const u = Math.cos(ang) * rad * Math.PI / 180, vv = (BIG_EL + Math.sin(ang) * rad) * Math.PI / 180;
+        const dx = Math.sin(u) * Math.cos(vv), dy = Math.sin(vv), dz = -Math.cos(u) * Math.cos(vv);
+        const ey = EYE - Yb; const B = ey * dy, C = ey * ey - R * R;
+        let tt = -B + Math.sqrt(B * B - C);
+        let px = dx * tt, py = EYE + dy * tt, pz = dz * tt, dir;
+        if (py > ceilH) { tt = (ceilH - EYE) / dy; px = dx * tt; pz = dz * tt; const h2 = (px * px + pz * pz) / (R * R); dir = [px / R, Math.sqrt(Math.max(0, 1 - h2)), pz / R]; }
+        else dir = [px / R, (py - Yb) / R, pz / R];
+        let best = -2, bc = null;
+        for (const c of cells) { if (!c.valid) continue; const dd = c.seed[0] * dir[0] + c.seed[1] * dir[1] + c.seed[2] * dir[2]; if (dd > best) { best = dd; bc = c; } }
+        tot++; if (bc && bc.missing) hit++;
+      }
+      return hit / tot;
+    },
+    wallStats() {
+      const r = { front: [0, 0], side: [0, 0], back: [0, 0], ceil: [0, 0] };
+      for (const c of cells) {
+        if (!c.valid) continue;
+        const q = c.dirs.map(S); let sx = 0, sy = 0, sz = 0; for (const a of q) { sx += a[0]; sy += a[1]; sz += a[2]; }
+        sx /= q.length; sy /= q.length; sz /= q.length;
+        if (sy < 1.0 || sy > 2.0) { if (sy > 2.2) { r.ceil[0]++; if (c.missing) r.ceil[1]++; } continue; }
+        const az = Math.abs(Math.atan2(sx, -sz) * 57.29578);
+        const k = az < 50 ? 'front' : az < 130 ? 'side' : 'back';
+        r[k][0]++; if (c.missing) r[k][1]++;
+      }
+      return r;
+    },
     update(dt, time, camera) {
       dt = dt || 0;
       t += dt; uTime.value = t;
@@ -672,6 +807,8 @@ export function createUniverse(scene, renderer, opts = {}) {
       dustU.uOpen.value = open; glowU.uOpen.value = open;
       const gs = 2.0 * open + 0.0001; floorGlow.scale.set(gs, gs, 1);
 
+      const rv = smooth(5.0, 8.0, ot);
+      uBig.value = rv; bigG.scale.setScalar(0.94 + 0.06 * rv); bigPlanet.rotation.y += dt * 0.012;
       space.rotation.y = t * 0.012;
       dome.rotation.x = t * 0.003;
       galaxy.material.rotation = t * 0.02;

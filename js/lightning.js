@@ -609,7 +609,7 @@ export function createEquipDetector(gauntlet, onEquip) {
     if (cooldown > 0) cooldown -= dt;
     const vis = !!gauntlet.visible;
     if (vis && !lastVisible) {
-      if ((!everVisible || hiddenTime >= 0.6) && cooldown <= 0) {
+      if ((!everVisible || hiddenTime >= 2.0) && cooldown <= 0) {
         cooldown = 2;
         if (onEquip) onEquip();
       }

@@ -6,12 +6,16 @@ import * as THREE from 'three';
 
 // ---- tunables -------------------------------------------------------------
 const CORE_R = 0.011;            // gem radius (m)
-const GRAB_RADIUS = 0.04;        // pinch point to core distance to grab
-const PINCH_ON = 0.02;           // thumb-tip <-> index-tip distance to start pinch
-const PINCH_OFF = 0.032;         // hysteresis release distance
+const GRAB_RADIUS = 0.06;        // pinch point to core distance to grab
+const PINCH_ON = 0.025;          // thumb-tip <-> index-tip distance to start pinch
+const PINCH_OFF = 0.04;         // hysteresis release distance
 const SNAP_RADIUS = 0.05;        // release within this of socket -> snaps back
 const TOUCH_RADIUS = 0.022;      // index tip touching a seated core
 const TOUCH_COOLDOWN = 0.8;
+const PINCH_DEBOUNCE = 0.08;     // s the release must stay open before dropping
+const LOST_GRACE_HELD = 0.5;     // s of lost free-hand tracking before a held core is dropped
+const PERCH_SCALE = 0.45;        // pet size multiplier while riding its core
+const DIE_T = 0.9;               // s of the destroy sequence
 const LOST_GRACE = 0.25;         // s of lost tracking before a held core is dropped
 const SEAT_OFFSET = new THREE.Vector3(0, 0.008, 0); // core centre in socket local space
 const HOLO_DIST = 1.2;           // m ahead of the user
@@ -35,6 +39,12 @@ const Y_MIN = 0.4, Y_MAX = 2.2, FLOOR = 0.3, CEIL = 2.3;
 const MAX_THROW = 4;             // m/s
 const PET_TOUCH_R = 0.08;        // open-hand fingertip to pet distance for petting
 const PET_TOUCH_V = 0.3;         // fingertip speed (m/s) for petting
+// ---- gather (fist) tunables ----
+const GATHER_DIST = 0.75;        // m in front of the camera
+const GATHER_DROP = 0.12;        // m below camera height
+const GATHER_GAP = 0.22;         // m between gathered pets
+const GATHER_FLY = 0.5;          // s flight time
+const GATHER_SCALE = 0.5;        // size multiplier while gathered
 
 export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand) {
   // ---- temporaries (reused, no per-frame allocation) ----
@@ -603,6 +613,8 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
     h.greet = { text: gt, tex: makeBubbleTexture(gt, h.color) };
     h.activated = { text: ACTIVATED[k], tex: makeBubbleTexture(ACTIVATED[k], h.color) };
     h.happies = HAPPY[k].map((t) => ({ text: t, tex: makeBubbleTexture(t, h.color) }));
+    h.nooo = { text: '\u00a1Nooo!', tex: makeBubbleTexture('\u00a1Nooo!', h.color) };
+    h.back = { text: '\u00a1He vuelto!', tex: makeBubbleTexture('\u00a1He vuelto!', h.color) };
     h.picks = PICK[k].map((t) => ({ text: t, tex: makeBubbleTexture(t, h.color) }));
     const mat = new THREE.MeshBasicMaterial({
       map: null, transparent: true, opacity: 0, depthWrite: false, toneMapped: false,
@@ -651,6 +663,7 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
   function say(i, entry) {
     const h = holos[i];
     if (!h || !h.bub) return;
+    if (h.dead && entry !== h.nooo) return;
     if (!entry) {
       let m = Math.floor(Math.random() * h.msgs.length);
       if (m === h.lastMsg) m = (m + 1) % h.msgs.length;
@@ -701,6 +714,8 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
       restT: 2 + Math.random() * 3, following: false, holder: null, hOff: new THREE.Vector3(),
       hold: 0, lively: 0, petCd: 0, pickCd: 0, happy: 0, happyEyeT: 0, eyeHap: 0, free: 9,
       tumX: 0, tumZ: 0, tvx: 0, tvz: 0, spinOff: 0, spinV: 0, prevHX: 0, prevHZ: 0,
+      dead: false, dying: 0, gone: false, perched: false, perchT: 0, rideK: 0, nooo: null, back: null, greetE: null,
+      gFrom: new THREE.Vector3(), gTo: new THREE.Vector3(), gT: 1, gat: 0,
       eyeArc: null, spPts: null, spP: null, spV: null, spT: 0, happies: null, picks: null,
     };
     (builders[i % 4] || builders[0])(h, color);
@@ -798,6 +813,7 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
   // INTERACTION (free hand)
   // ======================================================================
   let pinching = false;
+  let offT = 0;
   let held = null;
   let lostTimer = 0;
   let surge = 0;
@@ -814,6 +830,8 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
       ixPrev: new THREE.Vector3(), mdPrev: new THREE.Vector3(), hasPrev: false, hasMdPrev: false,
       valid: false, mdOk: false, spI: 0, spM: 0, pinching: false, lost: 0, heldPet: null,
       hist: new Float32Array((HMASK + 1) * 4), hI: 0, hN: 0,
+      sq: new Float32Array(15), sqY: new Float32Array(5), sqV: new Float32Array(5),
+      sqOk: new Uint8Array(5), sqHas: new Uint8Array(5),
     };
   }
   const HS_O = makeHS(otherHand);
@@ -898,7 +916,7 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
     return Math.sqrt(best);
   }
 
-  function petReady(h) { return h.group.visible && !h.holder && !(h.waking && h.wakeT < 0.9); }
+  function petReady(h) { return !gathered && !h.dead && !h.perched && h.group.visible && !h.holder && !(h.waking && h.wakeT < 0.9); }
 
   function grabPet(hs) {
     let best = null, bestR = 1;
@@ -1001,12 +1019,12 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
     play('pluck', { index: best.index, id: best.ai.id, color: best.ai.color });
   }
 
-  function releaseHeld() {
+  function releaseHeld(lost) {
     const c = held;
     held = null;
     if (!c) return;
     let near = false;
-    if (c.socket) {
+    if (c.socket && !lost) {
       c.socket.updateWorldMatrix(true, false);
       c.socket.getWorldPosition(tmpB);
       c.group.getWorldPosition(tmpA);
@@ -1028,15 +1046,21 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
     const wasPinch = pinching;
     if (d >= 0) {
       lostTimer = 0;
-      if (!pinching && d < PINCH_ON) { pinching = true; tryGrab(); }
-      else if (pinching && d > PINCH_OFF) { pinching = false; releaseHeld(); }
+      if (!pinching && d < PINCH_ON) { pinching = true; offT = 0; tryGrab(); }
+      else if (pinching) {
+        if (d > PINCH_OFF) {
+          offT += dt;
+          if (offT >= PINCH_DEBOUNCE) { pinching = false; offT = 0; releaseHeld(false); }
+        } else offT = 0;
+      }
     } else if (held || HS_O.heldPet) {
       lostTimer += dt;
-      if (lostTimer > LOST_GRACE) { pinching = false; releaseHeld(); }
+      if (lostTimer > LOST_GRACE_HELD) { pinching = false; offT = 0; releaseHeld(true); }
     } else {
-      pinching = false;
+      pinching = false; offT = 0;
     }
     HS_O.pinching = pinching;
+    if (pinching && d >= 0 && !held && !HS_O.heldPet) tryGrab();   // pinch slid onto a gem
     if (!wasPinch && pinching && !held) grabPet(HS_O);   // cores keep priority
     if (HS_O.heldPet && !pinching) releasePet(HS_O, d < 0);
 
@@ -1123,6 +1147,7 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
   let pointValid = false;
   let trackMix = 0;        // smoothed 0..1 "gauntlet hand tracked"
   let fistTarget = 0;
+  let gathered = false;
   let wakeActive = false;
 
   function readGauntletHand() {
@@ -1171,6 +1196,68 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
     h.restT = h.pers.rest * (0.6 + Math.random() * 0.8) * (1 - 0.5 * h.lively);
   }
 
+  // ---- squash = destroy ----
+  const SQ_NAMES = ['index-finger-tip', 'middle-finger-tip', 'ring-finger-tip', 'pinky-finger-tip', 'middle-finger-metacarpal'];
+  function readSquash(hs, dt) {
+    const H = hs.hand;
+    if (!hs.valid || !H || !H.joints) { hs.sqOk.fill(0); hs.sqHas.fill(0); return; }
+    for (let k = 0; k < 5; k++) {
+      hs.sqOk[k] = 0;
+      const j = H.joints[SQ_NAMES[k]];
+      if (!jointOk(j)) { hs.sqHas[k] = 0; continue; }
+      j.getWorldPosition(tmpA);
+      if (!isFinite(tmpA.x + tmpA.y + tmpA.z) || tmpA.lengthSq() < 1e-10) { hs.sqHas[k] = 0; continue; }
+      hs.sq[k * 3] = tmpA.x; hs.sq[k * 3 + 1] = tmpA.y; hs.sq[k * 3 + 2] = tmpA.z;
+      if (hs.sqHas[k] && dt > 0) hs.sqV[k] += ((hs.sqY[k] - tmpA.y) / dt - hs.sqV[k]) * 0.6; else hs.sqV[k] = 0;
+      hs.sqY[k] = tmpA.y; hs.sqHas[k] = 1; hs.sqOk[k] = 1;
+    }
+  }
+
+  function destroyPet(h) {
+    if (h.holder) releasePet(h.holder, true);
+    h.dead = true; h.dying = DIE_T; h.gone = false; h.perched = false;
+    h.happyEyeT = 0; h.burst = 1; h.vel.set(0, 0, 0);
+    sparkle(h);
+    for (let k = 0; k < SPN * 3; k++) h.spV[k] *= 2.4;
+    h.spT = 1.2;
+    say(h.index, h.nooo);
+    play('crackle');
+    play('pluck', { pitch: 0.5 });
+  }
+
+  function updateSquash(hs) {
+    if (!hs.valid) return;
+    if (hs === HS_O && pinching) return;
+    for (let i = 0; i < holos.length; i++) {
+      const h = holos[i];
+      if (!h.perched || h.dead || h.perchT < 0.3 || h.rideK < 0.6) continue;
+      let hit = false, fist = 0;
+      for (let k = 0; k < 5; k++) {
+        if (!hs.sqOk[k]) continue;
+        tmpB.set(hs.sq[k * 3], hs.sq[k * 3 + 1], hs.sq[k * 3 + 2]);
+        const d = petDist(h, tmpB);
+        if (k !== 3 && d < 0.05 && hs.sqV[k] > 0.4) hit = true;
+        if (k < 4 && d < 0.06) fist++;
+      }
+      if (hit || fist >= 4) destroyPet(h);
+    }
+  }
+
+  function regen(h, i, c) {
+    h.dead = false; h.gone = false; h.dying = 0; h.perched = false; h.rideK = 0; h.perchT = 0; h.holder = null;
+    c.group.getWorldPosition(coreW);
+    h.pos.set(coreW.x, coreW.y + 0.35, coreW.z);
+    h.vel.set(0, 0, 0); h.free = 0; h.following = false;
+    h.target.copy(h.pos); h.restT = 1;
+    h.group.position.copy(h.pos);
+    h.group.visible = true;
+    h.waking = true; h.wakeT = 0; h.woke = false; h.flare = 0;
+    h.eyeBall.visible = true; h.eyeArc.visible = false; h.eyeHap = 0; h.happyEyeT = 0;
+    h.burst = 0; h.tumX = h.tumZ = h.tvx = h.tvz = h.spinV = h.spinOff = 0;
+    h.greetT = 1.0; h.greetE = h.back;
+    c.flash = 1;
+  }
+
   function stepPet(h, i, dt, time, camOk, kAct) {
     const pos = h.pos, vel = h.vel, g = h.group;
     h.hold += ((h.holder ? 1 : 0) - h.hold) * (1 - Math.exp(-10 * dt));
@@ -1181,7 +1268,30 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
     if (h.happyEyeT > 0) h.happyEyeT -= dt;
     const ox = pos.x, oz = pos.z;
 
-    if (h.holder) {
+    const wantPerch = cores[i].state !== 'seated' && !gathered && !h.dead;
+    if (wantPerch !== h.perched) {
+      h.perched = wantPerch;
+      if (wantPerch) { if (h.holder) releasePet(h.holder, true); h.following = false; h.perchT = 0; }
+      else if (!gathered && !h.dead) { // hop off the core
+        vel.y += 0.9; h.free = 0; h.target.copy(pos); h.restT = 0.6 + Math.random() * 1.2;
+        h.tvx += (Math.random() - 0.5) * 3;
+      }
+    }
+
+    if (h.perched) {
+      h.perchT += dt;
+      cores[i].group.getWorldPosition(coreW);
+      const tx = coreW.x, ty = coreW.y + 0.04 + 0.2 * h.scale, tz = coreW.z;
+      const ex = tx - pos.x, ey = ty - pos.y, ez = tz - pos.z;
+      const stt = 0.08 + Math.min(0.35, Math.sqrt(ex * ex + ey * ey + ez * ez) * 0.4);
+      const om = 2 / stt, xx = om * dt, eK = 1 / (1 + xx + 0.48 * xx * xx + 0.235 * xx * xx * xx);
+      let tp = (vel.x - om * ex) * dt; vel.x = (vel.x - om * tp) * eK; pos.x = tx + (-ex + tp) * eK;
+      tp = (vel.y - om * ey) * dt; vel.y = (vel.y - om * tp) * eK; pos.y = ty + (-ey + tp) * eK;
+      tp = (vel.z - om * ez) * dt; vel.z = (vel.z - om * tp) * eK; pos.z = tz + (-ez + tp) * eK;
+      h.free = 0;
+    } else if (h.dead) {
+      vel.set(0, 0, 0);
+    } else if (h.holder) {
       const hs = h.holder;
       h.hOff.lerp(HOLD_REST, 1 - Math.exp(-6 * dt));
       tmpD.copy(hs.mid).add(h.hOff);
@@ -1192,6 +1302,15 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
       const k = 1 / dt;
       h.tvz += -(pos.x - ox) * k * 3 * dt;
       h.tvx += (pos.z - oz) * k * 3 * dt;
+    } else if (gathered) {
+      // fly to the formation slot (ease-out), then stay perfectly still
+      if (h.gT < 1) h.gT = Math.min(1, h.gT + dt / GATHER_FLY);
+      const e = 1 - (1 - h.gT) * (1 - h.gT) * (1 - h.gT);
+      pos.x = h.gFrom.x + (h.gTo.x - h.gFrom.x) * e;
+      pos.y = h.gFrom.y + (h.gTo.y - h.gFrom.y) * e;
+      pos.z = h.gFrom.z + (h.gTo.z - h.gFrom.z) * e;
+      vel.set(0, 0, 0);
+      h.free = 0;
     } else {
       h.free += dt;
       if (camOk) {
@@ -1221,6 +1340,7 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
         for (let j = 0; j < holos.length; j++) {
           if (j === i) continue;
           const o = holos[j];
+          if (o.dead) continue;
           let dx = pos.x - o.pos.x, dy = pos.y - o.pos.y, dz = pos.z - o.pos.z;
           const dd = Math.sqrt(dx * dx + dy * dy + dz * dz);
           if (dd < PET_SEP) {
@@ -1272,6 +1392,22 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
     h.spPts.material.opacity = Math.max(0, Math.min(1, h.spT / 0.5));
   }
 
+  // speech bubble (billboard, pop-in, fade-out); returns true while visible
+  function stepBubble(h, i, dt, time, sc) {
+    const bb = h.bub;
+    if (!bb.active) return false;
+    bb.t += dt;
+    const t = bb.t;
+    if (t >= BUB_LIFE) { bb.active = false; bb.mesh.visible = false; return false; }
+    let bs = 1;
+    if (t < 0.28) { const x = t / 0.28 - 1; bs = 1 + 2.70158 * x * x * x + 1.70158 * x * x; }
+    bb.mesh.scale.setScalar(Math.max(0.001, bs));
+    bb.mat.opacity = t > BUB_LIFE - 0.5 ? (BUB_LIFE - t) / 0.5 : Math.min(1, t / 0.12);
+    bb.mesh.position.set(h.head.x, h.head.y + 0.17 * sc + 0.03 + Math.sin(time * 2 + i) * 0.006, h.head.z);
+    bb.mesh.quaternion.copy(camQuat);
+    return true;
+  }
+
   function updateHolos(dt, time, camera) {
     if (!placed) return;
     if (camera) camera.getWorldPosition(camPos);
@@ -1283,10 +1419,11 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
 
     // which hologram is pointed at (smallest angle within 12 deg)
     let pointed = -1;
-    if (pointValid) {
+    if (pointValid && !gathered) {
       let bestCos = POINT_COS;
       for (let i = 0; i < holos.length; i++) {
         const h = holos[i];
+        if (h.dead) continue;
         vHolo.subVectors(h.head, pOrig);
         const d = vHolo.length();
         if (d < 0.05) continue;
@@ -1307,13 +1444,31 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
       const out = isOut(c);
       if (out !== h.out) {
         h.out = out;
-        if (out) say(i, h.activated);
+        if (out && !h.dead) say(i, h.activated);
         play('hum', { index: i, id: h.ai.id, color: h.ai.color, active: out });
       }
       h.act += ((out ? 1 : 0) - h.act) * kAct;
       const act = h.act;
       const flash = c.flash;
       const g = h.group;
+      const noWrist = gathered || h.perched;
+
+      if (h.dying > 0) {
+        h.dying -= dt;
+        if (h.dying <= 0) {
+          h.dying = 0; h.gone = true; g.visible = false;
+          if (h.bub.active) h.bub.t = Math.max(h.bub.t, BUB_LIFE - 0.5);
+        }
+      }
+      if (h.dead && !h.dying && !out) regen(h, i, c);
+      if (h.gone) {
+        if (g.visible) g.visible = false;
+        updateSparks(h, dt);
+        h.beamAmt = 0;
+        if (h.beamPts.visible) h.beamPts.visible = h.beamLine.visible = false;
+        if (stepBubble(h, i, dt, time, h.scale)) anyBubble = true;
+        continue;
+      }
 
       // ---- equip wake-up sequence (staggered) ----
       let wakeMul = 1, scanP = -1;
@@ -1336,7 +1491,9 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
       // ---- smoothed reactions ----
       let proxT = 0, dist = 9;
       h.head.set(g.position.x, g.position.y + HEAD_Y * h.scale, g.position.z);
-      if (wristValid) {
+      h.gat += ((gathered ? 1 : 0) - h.gat) * (1 - Math.exp(-(gathered ? 7 : 8) * dt));
+      h.rideK += ((h.perched ? 1 : 0) - h.rideK) * (1 - Math.exp(-8 * dt));
+      if (wristValid && !noWrist) {
         dist = h.head.distanceTo(wristPos);
         proxT = Math.max(0, 1 - dist / PROX_RADIUS);
       }
@@ -1347,14 +1504,15 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
         if (!h.wasPointed && h.sayCd <= 0 && !(h.waking && h.wakeT < 0.9)) say(i);
         h.wasPointed = true;
       } else h.wasPointed = false;
-      if (h.greetT >= 0) { h.greetT -= dt; if (h.greetT < 0) { h.greetT = -1; say(i, h.greet); } }
+      if (h.greetT >= 0) { h.greetT -= dt; if (h.greetT < 0) { h.greetT = -1; say(i, h.greetE || h.greet); h.greetE = null; } }
       h.look += (trackMix - h.look) * kAct;
       h.charge += (fistTarget - h.charge) * (1 - Math.exp(-(fistTarget > h.charge ? 6 : 3) * dt));
       if (h.burst > 0) h.burst = Math.max(0, h.burst - dt * 0.9);
       const prox = h.prox, sel = h.sel, charge = h.charge, burst = h.burst;
 
+      const dieMul = h.dying > 0 ? (0.25 + 0.75 * Math.random()) * Math.min(1, h.dying / 0.4) : 1;
       const inten = (0.3 + 0.7 * act + 0.6 * flash + 0.8 * surge + 0.5 * prox + 0.6 * sel +
-                     0.7 * charge + 1.0 * h.flare + 0.8 * burst + 0.3 * h.hold + 0.6 * h.happy) * wakeMul;
+                     0.7 * charge + 1.0 * h.flare + 0.8 * burst + 0.3 * h.hold + 0.6 * h.happy) * wakeMul * dieMul;
       for (let k = 0; k < h.mats.length; k++) {
         const e = h.mats[k];
         e.m.opacity = Math.min(1, e.base * inten);
@@ -1364,7 +1522,7 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
       const breathe = 1 + 0.025 * Math.sin(time * 1.6 * P.bf + i * 2.1);
       const sc = (HOLO_SCALE_DORMANT + (HOLO_SCALE_ACTIVE - HOLO_SCALE_DORMANT) * act) *
                  (1 + 0.2 * flash + 0.25 * surge + 0.1 * prox + 0.25 * h.flare + 0.2 * burst + 0.1 * h.happy) *
-                 (1 - 0.16 * charge) * (1 - (1 - PET_HELD_SCALE) * h.hold) * breathe;
+                 (1 - 0.16 * charge) * (1 - (1 - PET_HELD_SCALE) * h.hold) * breathe * (1 - (1 - GATHER_SCALE) * h.gat) * (1 - (1 - PERCH_SCALE) * h.rideK);
       h.scale = sc;
       let sy = sc * (1 - 0.14 * charge);
       let by = 0;
@@ -1394,10 +1552,10 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
 
       // ---- facing: camera by default, turn toward the wrist when tracked ----
       let tx = camPos.x, ty = camPos.y, tz = camPos.z;
-      if (wristValid) { tx = wristPos.x; ty = wristPos.y; tz = wristPos.z; }
+      if (wristValid && !noWrist) { tx = wristPos.x; ty = wristPos.y; tz = wristPos.z; }
       const camYaw = Math.atan2(camPos.x - g.position.x, camPos.z - g.position.z);
       let tgtYaw = camYaw;
-      if (wristValid) {
+      if (wristValid && !noWrist) {
         const wy = Math.atan2(wristPos.x - g.position.x, wristPos.z - g.position.z);
         tgtYaw = camYaw + wrapAngle(wy - camYaw) * 0.75 * h.look;
       }
@@ -1414,7 +1572,8 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
         if (h.glitchT < 0) { h.glitchT = (0.8 + Math.random() * 2.5) / (0.6 + P.glitch); h.glitchX = (Math.random() - 0.5) * 0.05 * P.glitch; h.glitchY = 0.12; }
         if (h.glitchY > 0) { h.glitchY -= dt; gl = h.glitchX; } else h.glitchX = 0;
       }
-      g.position.y = h.pos.y + Math.sin(time * 1.1 * P.bf + i * 1.3) * P.bob * (0.4 + act + 0.5 * prox + h.lively);
+      g.position.y = h.pos.y + Math.sin(time * 1.1 * P.bf + i * 1.3) * P.bob * (0.4 + act + 0.5 * prox + h.lively) * (1 - h.gat) * (1 - h.rideK) +
+        0.003 * Math.sin(time * 1.5 + i * 1.3) * h.gat;
       // direction to target in group-local space
       const dx = tx - g.position.x, dy = ty - h.head.y, dz = tz - g.position.z;
       const cy = Math.cos(h.yaw + h.spinOff), sny = Math.sin(h.yaw + h.spinOff);
@@ -1460,6 +1619,10 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
         h.openV += (lidT - h.openV) * kFast;
         const sy2 = h.openV * bl;
         h.eyeBall.scale.set(1 + 0.04 * sel, sy2 < 0.06 ? 0.06 : sy2, 1);
+        if (h.dying > 0) { // eye pops, then flickers out
+          const q = 1 - h.dying / DIE_T;
+          h.eyeBall.scale.multiplyScalar(q < 0.2 ? 1 + 7 * q : (q > 0.75 ? 0.001 : (Math.random() < 0.45 ? 0.05 : 1.3 * (1 - q))));
+        }
         h.eyeHap += ((h.happyEyeT > 0 ? 1 : 0) - h.eyeHap) * kFast;
         const hap = h.eyeHap > 0.5;
         if (h.eyeBall.visible === hap) h.eyeBall.visible = !hap;
@@ -1497,7 +1660,7 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
       } else if (h.shock.visible) h.shock.visible = false;
 
       // ---- beam to the pulled-out core ----
-      h.beamAmt += ((out ? 1 : 0) - h.beamAmt) * (1 - Math.exp(-5 * dt));
+      h.beamAmt += (((out && !h.dead) ? 1 : 0) - h.beamAmt) * (1 - Math.exp(-5 * dt));
       const ba = h.beamAmt;
       if (ba > 0.01) {
         h.beamPts.visible = h.beamLine.visible = true;
@@ -1542,26 +1705,11 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
       tmpColor.copy(h.color).lerp(WHITE, Math.min(1, act * 0.5 + flash * 0.4 + surge * 0.5 + sel * 0.6 + h.flare * 0.5));
       lab.material.color.copy(tmpColor);
 
-      // ---- speech bubble (billboard, pop-in, fade-out) ----
-      const bb = h.bub;
-      if (bb.active) {
-        bb.t += dt;
-        const t = bb.t;
-        if (t >= BUB_LIFE) { bb.active = false; bb.mesh.visible = false; }
-        else {
-          anyBubble = true;
-          let bs = 1;
-          if (t < 0.28) { const x = t / 0.28 - 1; bs = 1 + 2.70158 * x * x * x + 1.70158 * x * x; }
-          bb.mesh.scale.setScalar(Math.max(0.001, bs));
-          bb.mat.opacity = t > BUB_LIFE - 0.5 ? (BUB_LIFE - t) / 0.5 : Math.min(1, t / 0.12);
-          bb.mesh.position.set(h.head.x, h.head.y + 0.17 * sc + 0.03 + Math.sin(time * 2 + i) * 0.006, h.head.z);
-          bb.mesh.quaternion.copy(camQuat);
-        }
-      }
+      if (stepBubble(h, i, dt, time, sc)) anyBubble = true;
     }
 
     // idle chatter: one bubble at a time
-    if (!wakeActive) {
+    if (!wakeActive && !gathered) {
       idleT -= dt;
       if (idleT <= 0) {
         idleT = 7 + Math.random() * 5;
@@ -1580,6 +1728,8 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
     updateGauntletPinch(dt);
     updatePetting(HS_O);
     updatePetting(HS_G);
+    readSquash(HS_O, dt); readSquash(HS_G, dt);
+    updateSquash(HS_O); updateSquash(HS_G);
     updateCores(dt, time);
     updateHolos(dt, time, camera);
   }
@@ -1591,10 +1741,47 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
     if (!silent) play('surge', { all: true });
   }
 
+  // formation is computed once, at fist-close
+  function startGather() {
+    if (HS_O.heldPet) releasePet(HS_O, true);
+    if (HS_G.heldPet) releasePet(HS_G, true);
+    if (!isFinite(camPos.x + camPos.y + camPos.z + camQuat.x + camQuat.y + camQuat.z + camQuat.w)) return;
+    fwd.set(0, 0, -1).applyQuaternion(camQuat);
+    fwd.y = 0;
+    if (fwd.lengthSq() < 0.04) fwd.set(0, 0, -1); else fwd.normalize();
+    const rx = -fwd.z, rz = fwd.x;
+    const n = holos.length, step = GATHER_GAP / GATHER_DIST;
+    for (let i = 0; i < n; i++) {
+      const h = holos[i];
+      if (h.dead) continue;
+      const a = (i - (n - 1) / 2) * step;
+      const s = Math.sin(a) * GATHER_DIST, c = Math.cos(a) * GATHER_DIST;
+      h.gFrom.copy(h.pos);
+      h.gTo.set(camPos.x + fwd.x * c + rx * s, camPos.y - GATHER_DROP, camPos.z + fwd.z * c + rz * s);
+      h.gT = 0;
+      h.following = false;
+      h.vel.set(0, 0, 0);
+    }
+    gathered = true;
+  }
+
+  function endGather() {
+    gathered = false;
+    for (let i = 0; i < holos.length; i++) {
+      const h = holos[i];
+      h.vel.set(0, 0, 0);
+      h.free = 0;
+      h.following = false;
+      h.target.copy(h.pos);
+      h.restT = 0.3 + Math.random() * 1.2;
+    }
+  }
+
   // gauntlet-driven events: 'equip' | 'fist' ({closed}) | 'snap'
   function react(name, opts) {
     if (name === 'equip') {
       for (let i = 0; i < holos.length; i++) {
+        if (holos[i].dead) continue;
         holos[i].wakeT = -i * 0.25 - 0.001; // <0 => hidden until its turn
         holos[i].waking = true;
         holos[i].woke = false;
@@ -1603,6 +1790,8 @@ const gArc = new THREE.TorusGeometry(EYE_R * 0.8, EYE_R * 0.14, 6, 18, Math.PI);
       }
     } else if (name === 'fist') {
       fistTarget = (opts && opts.closed) ? 1 : 0;
+      if (fistTarget && !gathered && placed) startGather();
+      else if (!fistTarget && gathered) endGather();
       if (!fistTarget) { // release: small pop
         for (let i = 0; i < holos.length; i++) { holos[i].burst = Math.max(holos[i].burst, 0.35); cores[i].flash = Math.max(cores[i].flash, 0.5); }
       }

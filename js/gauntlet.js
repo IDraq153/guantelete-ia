@@ -377,18 +377,93 @@ export function createGauntlet(scene, hand, AIS) {
 
   let tracked = false;
 
-  function fetchJoints() {
+  // ---- tracking robustness: hold-last-pose + wrist smoothing (all preallocated)
+  const GRACE = 0.8;            // s: keep last good pose this long after tracking is lost
+  const JUMP2 = 0.15 * 0.15;    // m^2: per-frame jump considered implausible (occlusion glitch)
+  const SNAP2 = 0.30 * 0.30;    // m^2: smoothing snaps instead of lerping beyond this
+  const SMOOTH_RATE = 25;
+  const rawP = new THREE.Vector3();
+  const rawQ = new THREE.Quaternion();
+  const tgtP = new THREE.Vector3();
+  const tgtQ = new THREE.Quaternion();
+  const swP = new THREE.Vector3();      // smoothed wrist pose
+  const swQ = new THREE.Quaternion();
+  const swInv = new THREE.Quaternion();
+  const wLastP = new THREE.Vector3();   // last good raw wrist pose
+  const wLastQ = new THREE.Quaternion();
+  let wValid = false, wT = 0, hasSW = false;
+  const LP = new Array(N_JOINTS);       // last good joint pose, in smoothed-wrist local space
+  const LQ = new Array(N_JOINTS);
+  const gValid = new Array(N_JOINTS).fill(false);
+  const gT = new Array(N_JOINTS).fill(0);
+  for (let i = 0; i < N_JOINTS; i++) { LP[i] = new THREE.Vector3(); LQ[i] = new THREE.Quaternion(); }
+
+  function clearAll() {
+    wValid = false; hasSW = false;
+    for (let i = 0; i < N_JOINTS; i++) { OK[i] = false; gValid[i] = false; }
+  }
+
+  function readJoint(i, joints, handHidden) {
+    const j = joints && !handHidden ? joints[JOINT_NAMES[i]] : null;
+    if (!j || j.visible === false) return false;
+    j.getWorldPosition(rawP);
+    j.getWorldQuaternion(rawQ);
+    if (!Number.isFinite(rawP.x + rawP.y + rawP.z + rawQ.x + rawQ.y + rawQ.z + rawQ.w)) return false;
+    return true;
+  }
+
+  function fetchJoints(dt) {
     const joints = hand && hand.joints;
     const handHidden = hand && hand.visible === false;
-    for (let i = 0; i < N_JOINTS; i++) {
-      const j = joints && !handHidden ? joints[JOINT_NAMES[i]] : null;
-      if (j && j.visible !== false) {
-        j.getWorldPosition(P[i]);
-        j.getWorldQuaternion(Q[i]);
-        JR[i] = typeof j.jointRadius === 'number' && j.jointRadius > 0 ? j.jointRadius : 0;
-        OK[i] = true;
-      } else {
-        OK[i] = false;
+    const now = performance.now() * 0.001;
+    const d = dt > 0 && dt < 0.25 ? dt : (dt >= 0.25 ? 0.25 : 1 / 72);
+
+    // ---- wrist
+    let have = readJoint(0, joints, handHidden);
+    if (have && wValid && rawP.distanceToSquared(wLastP) > JUMP2) have = false; // implausible jump
+    if (have) {
+      wLastP.copy(rawP); wLastQ.copy(rawQ); wValid = true; wT = now;
+      const jr = joints[JOINT_NAMES[0]].jointRadius;
+      JR[0] = typeof jr === 'number' && jr > 0 ? jr : 0;
+    } else if (!(wValid && now - wT <= GRACE)) {
+      clearAll();   // grace expired (or never tracked): hide
+      return;
+    }
+    // target = fresh raw pose, or last good one while holding
+    tgtP.copy(wLastP); tgtQ.copy(wLastQ);
+    if (!hasSW || swP.distanceToSquared(tgtP) > SNAP2) {
+      swP.copy(tgtP); swQ.copy(tgtQ); hasSW = true;
+    } else {
+      const k = 1 - Math.exp(-d * SMOOTH_RATE);
+      swP.lerp(tgtP, k);
+      swQ.slerp(tgtQ, k);
+    }
+    P[0].copy(swP); Q[0].copy(swQ); OK[0] = true;
+    swInv.copy(swQ).invert();
+
+    // ---- other joints (held in wrist-local space so they follow the stable wrist)
+    for (let i = 1; i < N_JOINTS; i++) {
+      let ok = readJoint(i, joints, handHidden);
+      if (ok) {
+        tmp.copy(rawP).sub(swP).applyQuaternion(swInv);
+        if (gValid[i] && tmp.distanceToSquared(LP[i]) > JUMP2) ok = false;
+        else {
+          LP[i].copy(tmp);
+          LQ[i].multiplyQuaternions(swInv, rawQ);
+          P[i].copy(rawP); Q[i].copy(rawQ);
+          gValid[i] = true; gT[i] = now; OK[i] = true;
+          const jr = joints[JOINT_NAMES[i]].jointRadius;
+          JR[i] = typeof jr === 'number' && jr > 0 ? jr : 0;
+        }
+      }
+      if (!ok) {
+        if (gValid[i] && now - gT[i] <= GRACE) {
+          P[i].copy(LP[i]).applyQuaternion(swQ).add(swP);
+          Q[i].multiplyQuaternions(swQ, LQ[i]);
+          OK[i] = true;
+        } else {
+          gValid[i] = false; OK[i] = false;
+        }
       }
     }
   }
@@ -524,7 +599,7 @@ export function createGauntlet(scene, hand, AIS) {
 
   // ================================================================ API
   function update(dt, time) {
-    fetchJoints();
+    fetchJoints(dt);
     tracked = OK[0];
     group.visible = tracked;
     if (!tracked) return;
