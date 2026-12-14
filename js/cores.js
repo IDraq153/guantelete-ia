@@ -261,25 +261,55 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     s.position.set(x, y, z);
     return s;
   }
-  // the "face": a ring + pupil(s) floating in front of the head; pupils slide toward the target
+  // the "face": ONE big glowing eye (sclera + iris + dark pupil + catchlights) in front of the head.
+  // The ball group squashes in Y to blink / narrow; iris+pupil slide over the sclera surface.
+  const EYE_R = 0.038;
+  const EYE_PUPIL_X = [1, 1, 0.55, 1];  // GPT gets a narrower, slit-like pupil
   function addEye(h, color, kind) {
+    const R = EYE_R;
     const eye = new THREE.Group();
-    eye.position.set(0, HEAD_Y, 0.17);
-    const ring = new THREE.Mesh(gTorus, holoMat(h, color, 0.85, false));
-    ring.scale.setScalar(kind === 1 ? 0.045 : 0.03);
-    eye.add(ring);
-    const white = color.clone().lerp(WHITE, 0.7);
-    const pupils = [];
-    const n = kind === 1 ? 2 : 1;
-    for (let k = 0; k < n; k++) {
-      const p = new THREE.Mesh(kind === 3 ? gOcta : gSphere, holoMat(h, white, 1.0, false));
-      p.scale.setScalar(kind === 1 ? 0.009 : (kind === 2 ? 0.0105 : 0.0115));
-      if (kind === 2) p.scale.set(0.0075, 0.016, 0.0075); // slit
-      eye.add(p);
-      pupils.push({ m: p, ox: n === 2 ? (k ? 0.02 : -0.02) : 0 });
-    }
+    eye.position.set(0, HEAD_Y, 0.18);
+    // soft halo behind the eye
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: glowTex, color, transparent: true, opacity: 0.45,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    }));
+    halo.scale.set(R * 6, R * 5, 1);
+    halo.position.z = -0.006;
+    h.mats.push({ m: halo.material, base: 0.45 });
+    eye.add(halo);
+    const ball = new THREE.Group();
+    eye.add(ball);
+    const sclera = new THREE.Mesh(gSphere, holoMat(h, color.clone().lerp(WHITE, 0.55), 0.6, false));
+    sclera.scale.set(R * 1.2, R, R * 0.8);
+    ball.add(sclera);
+    const irisG = new THREE.Group();
+    ball.add(irisG);
+    const irisOuter = new THREE.Mesh(gSphere, holoMat(h, color, 1.0, false));
+    irisOuter.scale.set(R * 0.62, R * 0.62, R * 0.12);
+    const irisInner = new THREE.Mesh(gSphere, holoMat(h, color.clone().lerp(WHITE, 0.4), 1.0, false));
+    irisInner.scale.set(R * 0.46, R * 0.46, R * 0.12);
+    irisInner.position.z = R * 0.03;
+    const pm = new THREE.MeshBasicMaterial({ color: 0x03040a, transparent: true, opacity: 0.95, depthWrite: false });
+    h.mats.push({ m: pm, base: 0.95 });
+    const pupil = new THREE.Mesh(gSphere, pm);
+    pupil.scale.set(R * 0.24 * EYE_PUPIL_X[kind & 3], R * 0.24, R * 0.12);
+    pupil.position.z = R * 0.07;
+    irisG.add(irisOuter, irisInner, pupil);
+    const cm = new THREE.MeshBasicMaterial({
+      color: 0xffffff, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    h.mats.push({ m: cm, base: 1 });
+    const c1 = new THREE.Mesh(gSphere, cm);
+    c1.scale.setScalar(R * 0.12);
+    const c2 = new THREE.Mesh(gSphere, cm);
+    c2.scale.setScalar(R * 0.055);
+    ball.add(c1, c2);
+    sclera.renderOrder = 1; irisOuter.renderOrder = 2; irisInner.renderOrder = 3;
+    pupil.renderOrder = 4; c1.renderOrder = 5; c2.renderOrder = 5;
     h.body.add(eye);
-    h.eye = eye; h.eyeRing = ring; h.pupils = pupils;
+    h.eye = eye; h.eyeBall = ball; h.irisG = irisG; h.pupilM = pupil; h.catch1 = c1; h.catch2 = c2;
+    h.eyeKind = kind & 3;
   }
 
   const builders = {
@@ -425,6 +455,157 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     h.beamP = pg.attributes.position.array; h.beamL = lg.attributes.position.array;
   }
 
+  // ---- speech bubbles (textures pre-rendered once per message) ----
+  const BUB_W = 0.4, BUB_H = 0.2, BUB_LIFE = 3.5;
+  const gBubble = new THREE.PlaneGeometry(BUB_W, BUB_H);
+  gBubble.translate(0, BUB_H / 2, 0);   // origin at bottom-centre (tail tip)
+  const MESSAGES = [
+    ['\u00bfEn qu\u00e9 puedo ayudarte hoy?', 'Preg\u00fantame lo que quieras', 'Estoy listo para pensar contigo', 'Pensemos esto con calma', 'Cu\u00e9ntame tu idea'],
+    ['\u00bfBusco algo por ti?', 'Puedo ayudarte con eso', '\u00bfQu\u00e9 exploramos hoy?', 'Conecto ideas, \u00bfcu\u00e1les?', '\u00a1Vamos a descubrir algo!'],
+    ['\u00bfEn qu\u00e9 puedo servirte?', 'Dime y lo resolvemos', '\u00bfEscribimos algo juntos?', 'Tengo un plan, \u00bfempezamos?', 'Listo para trabajar'],
+    ['\u00bfQu\u00e9 quieres saber?', 'Pregunta sin miedo', 'Tengo respuestas, \u00bfy t\u00fa preguntas?', 'Sorpr\u00e9ndeme con una duda', '\u00bfSin filtros? Dispara'],
+  ];
+  const GREETS = [
+    '\u00a1Hola! Soy {n}, \u00bfen qu\u00e9 te ayudo?', '\u00a1Hola! Soy {n}, \u00bfqu\u00e9 exploramos?',
+    '\u00a1Hola! \u00bfEn qu\u00e9 puedo servirte?', '\u00a1Hola! Soy {n}, \u00bfqu\u00e9 quieres saber?',
+  ];
+  const ACTIVATED = [
+    '\u00a1Activado! \u00bfQu\u00e9 necesitas?', '\u00a1Despierto! \u00bfQu\u00e9 buscamos?',
+    '\u00a1En l\u00ednea! Dime qu\u00e9 necesitas', '\u00a1Libre al fin! \u00bfQu\u00e9 quieres saber?',
+  ];
+  const VOICE = [[1.0, 1.0], [1.2, 1.05], [0.9, 1.0], [0.7, 0.95]]; // [pitch, rate]
+
+  function makeBubbleTexture(text, color) {
+    const W = 384, H = 192;
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const g = c.getContext('2d');
+    const x0 = 10, y0 = 10, x1 = W - 10, y1 = 146, r = 28, cx = W / 2;
+    g.beginPath();
+    g.moveTo(x0 + r, y0);
+    g.arcTo(x1, y0, x1, y1, r);
+    g.arcTo(x1, y1, x0, y1, r);
+    g.lineTo(cx + 22, y1);
+    g.lineTo(cx, H - 6);
+    g.lineTo(cx - 22, y1);
+    g.arcTo(x0, y1, x0, y0, r);
+    g.arcTo(x0, y0, x1, y0, r);
+    g.closePath();
+    g.fillStyle = 'rgba(6,10,22,0.86)';
+    g.fill();
+    g.lineWidth = 5;
+    g.strokeStyle = '#' + color.getHexString();
+    g.shadowColor = g.strokeStyle;
+    g.shadowBlur = 10;
+    g.stroke();
+    g.shadowBlur = 0;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    const maxW = x1 - x0 - 36;
+    let fs = 40, lines = [text];
+    for (; fs >= 22; fs -= 3) {
+      g.font = 'bold ' + fs + 'px system-ui, Arial, sans-serif';
+      if (g.measureText(text).width <= maxW) { lines = [text]; break; }
+      const words = text.split(' ');
+      let best = null;
+      for (let k = 1; k < words.length; k++) { // best balanced 2-line split
+        const l1 = words.slice(0, k).join(' '), l2 = words.slice(k).join(' ');
+        const w = Math.max(g.measureText(l1).width, g.measureText(l2).width);
+        if (w <= maxW && (!best || w < best.w)) best = { w, l: [l1, l2] };
+      }
+      if (best) { lines = best.l; break; }
+      lines = [text];
+    }
+    g.fillStyle = '#ffffff';
+    g.shadowColor = g.strokeStyle;
+    g.shadowBlur = 6;
+    const lh = fs * 1.18, cy = (y0 + y1) / 2 + 2;
+    for (let k = 0; k < lines.length; k++) {
+      g.fillText(lines[k], cx, cy + (k - (lines.length - 1) / 2) * lh);
+    }
+    const t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.generateMipmaps = false;
+    t.minFilter = THREE.LinearFilter;
+    return t;
+  }
+
+  function makeBubble(h) {
+    const k = h.index % 4;
+    h.msgs = [];
+    for (let m = 0; m < MESSAGES[k].length; m++) {
+      h.msgs.push({ text: MESSAGES[k][m], tex: makeBubbleTexture(MESSAGES[k][m], h.color) });
+    }
+    const gt = GREETS[k].replace('{n}', h.ai.name || 'IA');
+    h.greet = { text: gt, tex: makeBubbleTexture(gt, h.color) };
+    h.activated = { text: ACTIVATED[k], tex: makeBubbleTexture(ACTIVATED[k], h.color) };
+    const mat = new THREE.MeshBasicMaterial({
+      map: null, transparent: true, opacity: 0, depthWrite: false, toneMapped: false,
+    });
+    const mesh = new THREE.Mesh(gBubble, mat);
+    mesh.visible = false;
+    mesh.renderOrder = 10;
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+    h.bub = { mesh, mat, t: 0, active: false };
+  }
+
+  // ---- voice (best effort) ----
+  let voiceOn = true;
+  let esVoice = null;
+  function pickVoice() {
+    try {
+      const vs = window.speechSynthesis.getVoices();
+      if (!vs || !vs.length) return;
+      let v = null;
+      for (let i = 0; i < vs.length; i++) { if (vs[i].lang && vs[i].lang.toLowerCase().indexOf('es') === 0) { v = vs[i]; break; } }
+      esVoice = v;
+    } catch (e) { /* ignore */ }
+  }
+  function speak(i, text) {
+    try {
+      if (!voiceOn || typeof window === 'undefined' || !window.speechSynthesis ||
+          typeof SpeechSynthesisUtterance === 'undefined') return;
+      const ss = window.speechSynthesis;
+      if (!esVoice) pickVoice();
+      ss.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = esVoice && esVoice.lang ? esVoice.lang : 'es-ES';
+      if (esVoice) u.voice = esVoice;
+      const vp = VOICE[i % 4];
+      u.pitch = vp[0]; u.rate = vp[1];
+      ss.speak(u);
+    } catch (e) { /* ignore */ }
+  }
+  function setVoice(enabled) {
+    voiceOn = !!enabled;
+    if (!voiceOn) { try { window.speechSynthesis.cancel(); } catch (e) { /* ignore */ } }
+  }
+
+  // show a bubble on hologram i. entry: {text, tex} or undefined = random line
+  function say(i, entry) {
+    const h = holos[i];
+    if (!h || !h.bub) return;
+    if (!entry) {
+      let m = Math.floor(Math.random() * h.msgs.length);
+      if (m === h.lastMsg) m = (m + 1) % h.msgs.length;
+      h.lastMsg = m;
+      entry = h.msgs[m];
+    }
+    const b = h.bub;
+    b.mat.map = entry.tex;
+    b.mat.needsUpdate = true;
+    b.t = 0;
+    b.active = true;
+    b.mesh.visible = true;
+    b.mesh.scale.setScalar(0.001);
+    b.mat.opacity = 0;
+    h.sayCd = 4;
+    idleT = Math.max(idleT, 4);
+    speak(i, entry.text);
+  }
+  let idleT = 8;
+
   for (let i = 0; i < AIS.length; i++) {
     const ai = AIS[i];
     const color = new THREE.Color(ai.color);
@@ -445,7 +626,9 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       pers: PERSONALITY[i % 4],
       glitchT: 1 + Math.random() * 2, glitchX: 0, glitchY: 0,
       ax: 0, az: 0,
-      eye: null, eyeRing: null, pupils: null,
+      eye: null, eyeBall: null, irisG: null, pupilM: null, catch1: null, catch2: null, eyeKind: 0,
+      eRX: 0, eRY: 0, eOX: 0, eOY: 0, blinkAt: 2 + Math.random() * 3, blinkP: -1, openV: 1,
+      bub: null, msgs: null, greetT: -1, sayCd: 0, wasPointed: false, lastMsg: -1,
       pPoints: null, pPos: null, pSt: null,
       beamPts: null, beamLine: null, beamP: null, beamL: null,
       shock: null, scan: null,
@@ -491,6 +674,7 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     h.label = label;
     group.add(label);
     scene.add(group);
+    makeBubble(h);
     holos.push(h);
   }
 
@@ -752,6 +936,8 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       }
     }
 
+    let anyBubble = false;
+    camera && camera.getWorldQuaternion(camQuat);
     const kAct = 1 - Math.exp(-4 * dt);
     const kFast = 1 - Math.exp(-8 * dt);
     wakeActive = false;
@@ -762,6 +948,7 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       const out = isOut(c);
       if (out !== h.out) {
         h.out = out;
+        if (out) say(i, h.activated);
         play('hum', { index: i, id: h.ai.id, color: h.ai.color, active: out });
       }
       h.act += ((out ? 1 : 0) - h.act) * kAct;
@@ -793,6 +980,12 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       }
       h.prox += (proxT - h.prox) * kFast;
       h.sel += (((pointed === i) ? 1 : 0) - h.sel) * kFast;
+      if (h.sayCd > 0) h.sayCd -= dt;
+      if (pointed === i) {
+        if (!h.wasPointed && h.sayCd <= 0 && !(h.waking && h.wakeT < 0.9)) say(i);
+        h.wasPointed = true;
+      } else h.wasPointed = false;
+      if (h.greetT >= 0) { h.greetT -= dt; if (h.greetT < 0) { h.greetT = -1; say(i, h.greet); } }
       h.look += (trackMix - h.look) * kAct;
       h.charge += (fistTarget - h.charge) * (1 - Math.exp(-(fistTarget > h.charge ? 6 : 3) * dt));
       if (h.burst > 0) h.burst = Math.max(0, h.burst - dt * 0.9);
@@ -873,18 +1066,37 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       // attraction vector for pedestal particles toward the gauntlet (body-local, horizontal)
       h.ax = (lx / hl) * 0.3; h.az = (lz / hl) * 0.3;
 
-      // ---- eye: pupils track the target; excitement widens them ----
+      // ---- eye: body turns toward the target, iris/pupil slide, blink, dilate/narrow ----
       if (h.eye) {
-        const exc = 1 + 0.5 * prox + 0.8 * sel + 0.4 * charge;
-        h.eye.rotation.y = Math.max(-0.7, Math.min(0.7, Math.atan2(lx, lz))) * 0.5 * h.look;
-        h.eyeRing.scale.setScalar((h.ai ? (i % 4 === 1 ? 0.045 : 0.03) : 0.03) * (1 + 0.15 * sel * Math.sin(time * 14)) * (1 + 0.1 * prox));
-        for (let k = 0; k < h.pupils.length; k++) {
-          const p = h.pupils[k];
-          p.m.position.set(p.ox + Math.max(-1, Math.min(1, lx * 1.4)) * 0.016,
-                           Math.max(-1, Math.min(1, ly * 1.4)) * 0.014, 0.004);
-          const bs = i % 4 === 2 ? 1 : exc;
-          p.m.scale.x = (i % 4 === 2 ? 0.0075 : (i % 4 === 1 ? 0.009 : (i % 4 === 3 ? 0.0115 : 0.0105))) * (i % 4 === 2 ? 1 + 0.3 * prox : bs);
+        const R = EYE_R;
+        const cl = (v) => (v > 1 ? 1 : (v < -1 ? -1 : v));
+        h.eRY += (cl(Math.atan2(lx, lz) / 0.9) * 0.45 - h.eRY) * kFast;
+        h.eRX += (cl(-Math.asin(cl(ly)) / 0.9) * 0.35 - h.eRX) * kFast;
+        h.eye.rotation.y = h.eRY;
+        h.eye.rotation.x = h.eRX;
+        h.eOX += (cl(lx * 1.6) * R * 0.38 - h.eOX) * kFast;
+        h.eOY += (cl(ly * 1.6) * R * 0.3 - h.eOY) * kFast;
+        const ox = h.eOX, oy = h.eOY;
+        const q = 1 - (ox * ox) / (1.44 * R * R) - (oy * oy) / (R * R);
+        const zi = 0.8 * R * Math.sqrt(q > 0 ? q : 0) * 0.97;
+        h.irisG.position.set(ox, oy, zi);
+        h.catch1.position.set(0.24 * R + ox * 0.4, 0.28 * R + oy * 0.4, zi + 0.15 * R);
+        h.catch2.position.set(-0.16 * R + ox * 0.4, -0.2 * R + oy * 0.4, zi + 0.14 * R);
+        // pupil dilation: excited/pointed widens, charging narrows
+        const dil = Math.max(0.5, 1 + 0.45 * sel + 0.3 * prox - 0.4 * charge + 0.12 * Math.sin(time * 14) * sel);
+        h.pupilM.scale.set(R * 0.24 * EYE_PUPIL_X[h.eyeKind] * dil, R * 0.24 * dil, R * 0.12);
+        // blink
+        if (h.blinkP < 0) {
+          if (time >= h.blinkAt) h.blinkP = 0;
+        } else {
+          h.blinkP += dt / 0.18;
+          if (h.blinkP >= 1) { h.blinkP = -1; h.blinkAt = time + 2.5 + Math.random() * 3.5; }
         }
+        const bl = h.blinkP >= 0 ? 1 - Math.sin(Math.PI * h.blinkP) : 1;
+        const lidT = (1 + 0.12 * Math.max(sel, prox * 0.6)) * (1 - 0.5 * charge);
+        h.openV += (lidT - h.openV) * kFast;
+        const sy2 = h.openV * bl;
+        h.eyeBall.scale.set(1 + 0.04 * sel, sy2 < 0.06 ? 0.06 : sy2, 1);
       }
 
       // ---- pedestal particles (rise; pulled toward the gauntlet on fist; burst on snap) ----
@@ -962,6 +1174,32 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
       lab.material.opacity = Math.min(1, (0.3 + 0.7 * act + 0.5 * flash + 0.6 * surge + 0.5 * sel + 0.4 * pulse + 0.3 * prox) * wakeMul);
       tmpColor.copy(h.color).lerp(WHITE, Math.min(1, act * 0.5 + flash * 0.4 + surge * 0.5 + sel * 0.6 + h.flare * 0.5));
       lab.material.color.copy(tmpColor);
+
+      // ---- speech bubble (billboard, pop-in, fade-out) ----
+      const bb = h.bub;
+      if (bb.active) {
+        bb.t += dt;
+        const t = bb.t;
+        if (t >= BUB_LIFE) { bb.active = false; bb.mesh.visible = false; }
+        else {
+          anyBubble = true;
+          let bs = 1;
+          if (t < 0.28) { const x = t / 0.28 - 1; bs = 1 + 2.70158 * x * x * x + 1.70158 * x * x; }
+          bb.mesh.scale.setScalar(Math.max(0.001, bs));
+          bb.mat.opacity = t > BUB_LIFE - 0.5 ? (BUB_LIFE - t) / 0.5 : Math.min(1, t / 0.12);
+          bb.mesh.position.set(h.head.x, h.head.y + 0.17 * sc + 0.03 + Math.sin(time * 2 + i) * 0.006, h.head.z);
+          bb.mesh.quaternion.copy(camQuat);
+        }
+      }
+    }
+
+    // idle chatter: one bubble at a time
+    if (!wakeActive) {
+      idleT -= dt;
+      if (idleT <= 0) {
+        idleT = 7 + Math.random() * 5;
+        if (!anyBubble && holos.length) say(Math.floor(Math.random() * holos.length));
+      }
     }
   }
 
@@ -990,6 +1228,7 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
         holos[i].waking = true;
         holos[i].woke = false;
         holos[i].flare = 0;
+        holos[i].greetT = 1.2 + i * 0.9;
       }
     } else if (name === 'fist') {
       fistTarget = (opts && opts.closed) ? 1 : 0;
@@ -1002,5 +1241,5 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand
     }
   }
 
-  return { update, triggerAll, react, cores, holograms: holos };
+  return { update, triggerAll, react, setVoice, cores, holograms: holos };
 }
