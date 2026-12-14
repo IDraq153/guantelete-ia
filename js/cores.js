@@ -1,6 +1,7 @@
 // cores.js — 4 AI cores seated on the gauntlet bracer + 4 holographic avatars.
 // Pinch-grab with the free hand, snap-back to socket, floating cores, holograms that
-// activate while their core is out of the socket.
+// activate while their core is out of the socket. Holograms track, lean toward and react
+// to the gauntlet hand (eye tracking, proximity, pointing, beams to pulled cores, react()).
 import * as THREE from 'three';
 
 // ---- tunables -------------------------------------------------------------
@@ -15,11 +16,15 @@ const LOST_GRACE = 0.25;         // s of lost tracking before a held core is dro
 const SEAT_OFFSET = new THREE.Vector3(0, 0.008, 0); // core centre in socket local space
 const HOLO_DIST = 1.2;           // m ahead of the user
 const HOLO_SPACING = 0.45;       // m between holograms along the arc
-const HOLO_SCALE_DORMANT = 0.55;
-const HOLO_SCALE_ACTIVE = 1.1;
+const HOLO_SCALE_DORMANT = 0.95;   // body is ~0.47 units tall -> ~0.45 m dormant
+const HOLO_SCALE_ACTIVE = 1.6;     // ~0.75 m when active
+const PROX_RADIUS = 0.6;           // gauntlet hand closer than this excites a hologram
+const POINT_COS = Math.cos(12 * Math.PI / 180);
+const HEAD_Y = 0.1;                // head height in body space
+const TAU = Math.PI * 2;
 const PLACE_TIMEOUT = 4;         // s: place anyway if camera pose never looks valid
 
-export function createCores(scene, gauntlet, otherHand, AIS, audio) {
+export function createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand) {
   // ---- temporaries (reused, no per-frame allocation) ----
   const tTh = new THREE.Vector3();
   const tIx = new THREE.Vector3();
@@ -166,6 +171,9 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
   // HOLOGRAMS
   // ======================================================================
   const holos = [];
+  const PCOUNT = 34;     // pedestal particles per hologram
+  const NB = 26;         // beam particles
+  const NL = 24;         // beam line vertices
 
   function holoMat(h, color, opacity, wire) {
     const m = new THREE.MeshBasicMaterial({
@@ -210,12 +218,16 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
   const gTorus = new THREE.TorusGeometry(1, 0.035, 6, 40);
   const gTorso = new THREE.CylinderGeometry(0.04, 0.1, 0.24, 16, 5, true);
   const gBase = new THREE.RingGeometry(0.09, 0.125, 40);
+  const gBase2 = new THREE.RingGeometry(0.15, 0.165, 48);
+  const gDisc = new THREE.CircleGeometry(0.15, 32);
+  const gShaft = new THREE.CylinderGeometry(0.06, 0.12, 0.5, 20, 1, true);
   const gOcta = new THREE.OctahedronGeometry(1, 0);
   const gDodeca = new THREE.DodecahedronGeometry(1, 0);
   const gKnot = new THREE.TorusKnotGeometry(0.05, 0.016, 64, 8, 2, 3);
   const gBeam = new THREE.CylinderGeometry(0.012, 0.012, 0.3, 6, 1, true);
   const gCube = new THREE.BoxGeometry(0.03, 0.03, 0.03);
   const gLabel = new THREE.PlaneGeometry(0.42, 0.105);
+  const gShock = new THREE.RingGeometry(0.95, 1.0, 48);
 
   function addBase(h, color) {
     const ring = new THREE.Mesh(gBase, holoMat(h, color, 0.6, false));
@@ -223,6 +235,19 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
     ring.position.y = -0.2;
     h.body.add(ring);
     addRot(h, ring, 'z', 0.6);
+    // outer counter-rotating ring, glowing disc and a faint light shaft = energy pedestal
+    const ring2 = new THREE.Mesh(gBase2, holoMat(h, color, 0.45, false));
+    ring2.rotation.x = -Math.PI / 2;
+    ring2.position.y = -0.2;
+    h.body.add(ring2);
+    addRot(h, ring2, 'z', -0.9);
+    const disc = new THREE.Mesh(gDisc, holoMat(h, color, 0.16, false));
+    disc.rotation.x = -Math.PI / 2;
+    disc.position.y = -0.203;
+    h.body.add(disc);
+    const shaft = new THREE.Mesh(gShaft, holoMat(h, color, 0.07, false));
+    shaft.position.y = 0.05;
+    h.body.add(shaft);
   }
   function addTorso(h, color) {
     const t = new THREE.Mesh(gTorso, holoMat(h, color, 0.35, false));
@@ -235,6 +260,26 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
     s.scale.setScalar(r);
     s.position.set(x, y, z);
     return s;
+  }
+  // the "face": a ring + pupil(s) floating in front of the head; pupils slide toward the target
+  function addEye(h, color, kind) {
+    const eye = new THREE.Group();
+    eye.position.set(0, HEAD_Y, 0.17);
+    const ring = new THREE.Mesh(gTorus, holoMat(h, color, 0.85, false));
+    ring.scale.setScalar(kind === 1 ? 0.045 : 0.03);
+    eye.add(ring);
+    const white = color.clone().lerp(WHITE, 0.7);
+    const pupils = [];
+    const n = kind === 1 ? 2 : 1;
+    for (let k = 0; k < n; k++) {
+      const p = new THREE.Mesh(kind === 3 ? gOcta : gSphere, holoMat(h, white, 1.0, false));
+      p.scale.setScalar(kind === 1 ? 0.009 : (kind === 2 ? 0.0105 : 0.0115));
+      if (kind === 2) p.scale.set(0.0075, 0.016, 0.0075); // slit
+      eye.add(p);
+      pupils.push({ m: p, ox: n === 2 ? (k ? 0.02 : -0.02) : 0 });
+    }
+    h.body.add(eye);
+    h.eye = eye; h.eyeRing = ring; h.pupils = pupils;
   }
 
   const builders = {
@@ -327,11 +372,64 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
     },
   };
 
+  // per-AI personality: bob amplitude/frequency, sway, glance rate, jitter (glitchy)
+  const PERSONALITY = [
+    { bob: 0.012, bf: 1.0, sway: 0.03, swf: 0.7, glitch: 0 },      // calm, deliberate
+    { bob: 0.020, bf: 1.7, sway: 0.07, swf: 1.3, glitch: 0 },      // playful, swaying
+    { bob: 0.008, bf: 1.2, sway: 0.015, swf: 2.1, glitch: 0.2 },   // precise, tiny ticks
+    { bob: 0.015, bf: 1.4, sway: 0.05, swf: 1.0, glitch: 1.0 },    // jittery, glitchy
+  ];
+
+  function makeParticles(h, color) {
+    const pos = new Float32Array(PCOUNT * 3);
+    const st = new Float32Array(PCOUNT * 4); // ang, rad, y, speed
+    for (let k = 0; k < PCOUNT; k++) {
+      st[k * 4] = Math.random() * TAU;
+      st[k * 4 + 1] = 0.03 + Math.random() * 0.11;
+      st[k * 4 + 2] = -0.2 + Math.random() * 0.62;
+      st[k * 4 + 3] = 0.05 + Math.random() * 0.1;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    const m = new THREE.PointsMaterial({
+      color: color.clone().lerp(WHITE, 0.3), size: 0.013, map: glowTex, transparent: true, opacity: 0.9,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    h.mats.push({ m, base: 0.9 });
+    const p = new THREE.Points(geo, m);
+    p.frustumCulled = false;
+    h.body.add(p);
+    h.pPoints = p; h.pPos = pos; h.pSt = st;
+  }
+
+  function makeBeam(h, color) {
+    const col = color.clone().lerp(WHITE, 0.35);
+    const pg = new THREE.BufferGeometry();
+    pg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(NB * 3), 3));
+    const pm = new THREE.PointsMaterial({
+      color: col, size: 0.016, map: glowTex, transparent: true, opacity: 0.0,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    const pts = new THREE.Points(pg, pm);
+    pts.frustumCulled = false;
+    const lg = new THREE.BufferGeometry();
+    lg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(NL * 3), 3));
+    const lm = new THREE.LineBasicMaterial({
+      color, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    const line = new THREE.Line(lg, lm);
+    line.frustumCulled = false;
+    pts.visible = line.visible = false;
+    scene.add(pts, line);
+    h.beamPts = pts; h.beamLine = line;
+    h.beamP = pg.attributes.position.array; h.beamL = lg.attributes.position.array;
+  }
+
   for (let i = 0; i < AIS.length; i++) {
     const ai = AIS[i];
     const color = new THREE.Color(ai.color);
     const group = new THREE.Group();   // placed + yaw-faced + bobbed
-    const body = new THREE.Group();    // scaled
+    const body = new THREE.Group();    // scaled / leaned
     group.add(body);
     group.visible = false;
     const h = {
@@ -340,9 +438,45 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
       act: 0, out: false, baseY: 0,
       scale: HOLO_SCALE_DORMANT,
       label: null,
+      head: new THREE.Vector3(),
+      yaw: 0, yawInit: false,
+      prox: 0, sel: 0, look: 0, charge: 0, burst: 0, beamAmt: 0,
+      wakeT: 0, waking: false, woke: false, flare: 0,
+      pers: PERSONALITY[i % 4],
+      glitchT: 1 + Math.random() * 2, glitchX: 0, glitchY: 0,
+      ax: 0, az: 0,
+      eye: null, eyeRing: null, pupils: null,
+      pPoints: null, pPos: null, pSt: null,
+      beamPts: null, beamLine: null, beamP: null, beamL: null,
+      shock: null, scan: null,
     };
     (builders[i % 4] || builders[0])(h, color);
+    addEye(h, color, i % 4);
+    makeParticles(h, color);
+    makeBeam(h, color);
     body.scale.setScalar(HOLO_SCALE_DORMANT);
+
+    // snap shockwave ring + equip scan ring (not in h.mats: driven manually)
+    const shockMat = new THREE.MeshBasicMaterial({
+      color: color.clone().lerp(WHITE, 0.4), transparent: true, opacity: 0,
+      blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+    });
+    const shock = new THREE.Mesh(gShock, shockMat);
+    shock.rotation.x = -Math.PI / 2;
+    shock.position.y = -0.2;
+    shock.visible = false;
+    body.add(shock);
+    h.shock = shock;
+    const scanMat = new THREE.MeshBasicMaterial({
+      color: color.clone().lerp(WHITE, 0.6), transparent: true, opacity: 0,
+      blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+    });
+    const scan = new THREE.Mesh(gShock, scanMat);
+    scan.rotation.x = -Math.PI / 2;
+    scan.scale.setScalar(0.18);
+    scan.visible = false;
+    body.add(scan);
+    h.scan = scan;
 
     const lm = new THREE.MeshBasicMaterial({
       map: makeLabelTexture(ai.name),
@@ -382,7 +516,9 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
       const g = holos[i].group;
       g.position.set(camPos.x + fwd.x * c + rx * s, camPos.y - 0.05, camPos.z + fwd.z * c + rz * s);
       holos[i].baseY = g.position.y;
-      g.rotation.y = Math.atan2(camPos.x - g.position.x, camPos.z - g.position.z);
+      holos[i].yaw = Math.atan2(camPos.x - g.position.x, camPos.z - g.position.z);
+      holos[i].yawInit = true;
+      g.rotation.y = holos[i].yaw;
       g.visible = true;
     }
     placed = true;
@@ -553,15 +689,76 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
     }
   }
 
+
+  // ======================================================================
+  // GAUNTLET-HAND AWARENESS (wrist position + index pointing ray)
+  // ======================================================================
+  const wristPos = new THREE.Vector3();
+  const pOrig = new THREE.Vector3();
+  const pDir = new THREE.Vector3();
+  const pTip = new THREE.Vector3();
+  const vHolo = new THREE.Vector3();
+  const coreW = new THREE.Vector3();
+  let wristValid = false;
+  let pointValid = false;
+  let trackMix = 0;        // smoothed 0..1 "gauntlet hand tracked"
+  let fistTarget = 0;
+  let wakeActive = false;
+
+  function readGauntletHand() {
+    wristValid = false;
+    pointValid = false;
+    const H = gauntletHand;
+    if (!H || H.visible === false || !H.joints) return;
+    const J = H.joints;
+    const w = J['wrist'];
+    if (!jointOk(w)) return;
+    w.getWorldPosition(wristPos);
+    if (!isFinite(wristPos.x + wristPos.y + wristPos.z) || wristPos.lengthSq() < 1e-10) return;
+    wristValid = true;
+    const a = J['index-finger-phalanx-proximal'], b = J['index-finger-tip'];
+    if (!jointOk(a) || !jointOk(b)) return;
+    a.getWorldPosition(pOrig);
+    b.getWorldPosition(pTip);
+    pDir.subVectors(pTip, pOrig);
+    const l = pDir.length();
+    if (!isFinite(l) || l < 1e-4 || pOrig.lengthSq() < 1e-10) return;
+    pDir.multiplyScalar(1 / l);
+    pointValid = true;
+  }
+
+  function wrapAngle(a) { return Math.atan2(Math.sin(a), Math.cos(a)); }
+
   function updateHolos(dt, time, camera) {
     if (!placed) return;
     if (camera) camera.getWorldPosition(camPos);
     const camOk = isFinite(camPos.x + camPos.y + camPos.z);
     scanTex.offset.y = -(time * 0.15) % 1;
+
+    readGauntletHand();
+    trackMix += ((wristValid ? 1 : 0) - trackMix) * (1 - Math.exp(-5 * dt));
+
+    // which hologram is pointed at (smallest angle within 12 deg)
+    let pointed = -1;
+    if (pointValid) {
+      let bestCos = POINT_COS;
+      for (let i = 0; i < holos.length; i++) {
+        const h = holos[i];
+        vHolo.subVectors(h.head, pOrig);
+        const d = vHolo.length();
+        if (d < 0.05) continue;
+        const cs = vHolo.dot(pDir) / d;
+        if (cs > bestCos) { bestCos = cs; pointed = i; }
+      }
+    }
+
     const kAct = 1 - Math.exp(-4 * dt);
+    const kFast = 1 - Math.exp(-8 * dt);
+    wakeActive = false;
     for (let i = 0; i < holos.length; i++) {
       const h = holos[i];
       const c = cores[i];
+      const P = h.pers;
       const out = isOut(c);
       if (out !== h.out) {
         h.out = out;
@@ -570,31 +767,200 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
       h.act += ((out ? 1 : 0) - h.act) * kAct;
       const act = h.act;
       const flash = c.flash;
+      const g = h.group;
 
-      const inten = 0.3 + 0.7 * act + 0.6 * flash + 0.8 * surge;
+      // ---- equip wake-up sequence (staggered) ----
+      let wakeMul = 1, scanP = -1;
+      if (h.waking) {
+        h.wakeT += dt;
+        const t = h.wakeT;
+        if (t < 0) { wakeMul = 0; }
+        else {
+          if (!h.woke) { h.woke = true; c.flash = Math.max(c.flash, 1); }
+          if (t < 0.9) { scanP = t / 0.9; wakeMul = 0.1 + 0.9 * scanP; h.flare = 0; }
+          else if (t < 1.8) { h.flare = 1 - (t - 0.9) / 0.9; }
+          else { h.flare = 0; h.waking = false; h.woke = false; }
+        }
+        wakeActive = true;
+      }
+
+      // ---- smoothed reactions ----
+      let proxT = 0, dist = 9;
+      h.head.set(g.position.x, g.position.y + HEAD_Y * h.scale, g.position.z);
+      if (wristValid) {
+        dist = h.head.distanceTo(wristPos);
+        proxT = Math.max(0, 1 - dist / PROX_RADIUS);
+      }
+      h.prox += (proxT - h.prox) * kFast;
+      h.sel += (((pointed === i) ? 1 : 0) - h.sel) * kFast;
+      h.look += (trackMix - h.look) * kAct;
+      h.charge += (fistTarget - h.charge) * (1 - Math.exp(-(fistTarget > h.charge ? 6 : 3) * dt));
+      if (h.burst > 0) h.burst = Math.max(0, h.burst - dt * 0.9);
+      const prox = h.prox, sel = h.sel, charge = h.charge, burst = h.burst;
+
+      const inten = (0.3 + 0.7 * act + 0.6 * flash + 0.8 * surge + 0.5 * prox + 0.6 * sel +
+                     0.7 * charge + 1.0 * h.flare + 0.8 * burst) * wakeMul;
       for (let k = 0; k < h.mats.length; k++) {
         const e = h.mats[k];
         e.m.opacity = Math.min(1, e.base * inten);
       }
-      const sc = (HOLO_SCALE_DORMANT + (HOLO_SCALE_ACTIVE - HOLO_SCALE_DORMANT) * act) *
-                 (1 + 0.2 * flash + 0.25 * surge);
-      h.body.scale.setScalar(sc);
 
-      const spin = (0.25 + 2.2 * act + 3 * surge) * dt;
+      // ---- scale: breathing, crouch when charging, swell when excited ----
+      const breathe = 1 + 0.025 * Math.sin(time * 1.6 * P.bf + i * 2.1);
+      const sc = (HOLO_SCALE_DORMANT + (HOLO_SCALE_ACTIVE - HOLO_SCALE_DORMANT) * act) *
+                 (1 + 0.2 * flash + 0.25 * surge + 0.1 * prox + 0.25 * h.flare + 0.2 * burst) *
+                 (1 - 0.16 * charge) * breathe;
+      h.scale = sc;
+      let sy = sc * (1 - 0.14 * charge);
+      let by = 0;
+      if (scanP >= 0) { // materialize bottom-up from a scan line
+        const e = scanP * scanP * (3 - 2 * scanP);
+        sy = Math.max(0.001, sy * e);
+        by = -0.2 * sc * (1 - e);
+      }
+      h.body.scale.set(sc * (1 + 0.1 * charge), sy, sc * (1 + 0.1 * charge));
+      h.body.position.y = by;
+      if (scanP >= 0 || h.flare > 0) {
+        h.scan.visible = scanP >= 0;
+        if (scanP >= 0) {
+          const e = scanP * scanP * (3 - 2 * scanP);
+          h.scan.position.y = -0.2 + 0.47 * e;
+          h.scan.scale.setScalar(0.1 + 0.14 * Math.sin(Math.PI * e) + 0.08);
+          h.scan.material.opacity = 0.9 * (1 - 0.4 * e);
+        }
+      } else if (h.scan.visible) h.scan.visible = false;
+
+      // ---- rotations of parts ----
+      const spin = (0.25 + 2.2 * act + 3 * surge + 1.6 * prox + 1.2 * sel + 3 * charge + 4 * burst) * dt;
       for (let k = 0; k < h.rot.length; k++) {
         const r = h.rot[k];
         r.o.rotation[r.ax] += r.s * spin;
       }
 
-      const g = h.group;
-      g.position.y = h.baseY + Math.sin(time * 1.1 + i * 1.3) * 0.012 * (0.4 + act);
-      if (camOk) g.rotation.y = Math.atan2(camPos.x - g.position.x, camPos.z - g.position.z);
+      // ---- facing: camera by default, turn toward the wrist when tracked ----
+      let tx = camPos.x, ty = camPos.y, tz = camPos.z;
+      if (wristValid) { tx = wristPos.x; ty = wristPos.y; tz = wristPos.z; }
+      const camYaw = Math.atan2(camPos.x - g.position.x, camPos.z - g.position.z);
+      let tgtYaw = camYaw;
+      if (wristValid) {
+        const wy = Math.atan2(wristPos.x - g.position.x, wristPos.z - g.position.z);
+        tgtYaw = camYaw + wrapAngle(wy - camYaw) * 0.75 * h.look;
+      }
+      if (camOk) {
+        if (!h.yawInit) { h.yaw = camYaw; h.yawInit = true; }
+        h.yaw += wrapAngle(tgtYaw - h.yaw) * (1 - Math.exp(-(4 + 6 * prox) * dt));
+        g.rotation.y = h.yaw;
+      }
 
+      // ---- personality motion + lean toward the hand ----
+      let gl = 0;
+      if (P.glitch > 0) {
+        h.glitchT -= dt;
+        if (h.glitchT < 0) { h.glitchT = (0.8 + Math.random() * 2.5) / (0.6 + P.glitch); h.glitchX = (Math.random() - 0.5) * 0.05 * P.glitch; h.glitchY = 0.12; }
+        if (h.glitchY > 0) { h.glitchY -= dt; gl = h.glitchX; } else h.glitchX = 0;
+      }
+      g.position.y = h.baseY + Math.sin(time * 1.1 * P.bf + i * 1.3) * P.bob * (0.4 + act + 0.5 * prox);
+      // direction to target in group-local space
+      const dx = tx - g.position.x, dy = ty - h.head.y, dz = tz - g.position.z;
+      const cy = Math.cos(h.yaw), sny = Math.sin(h.yaw);
+      let lx = dx * cy - dz * sny, lz = dx * sny + dz * cy, ly = dy;
+      const ll = Math.sqrt(lx * lx + ly * ly + lz * lz) || 1;
+      lx /= ll; ly /= ll; lz /= ll;
+      const hl = Math.sqrt(lx * lx + lz * lz) || 1;
+      const lean = 0.32 * prox * (1 - 0.5 * charge);
+      h.body.rotation.x = lean * (lz / hl) + 0.04 * Math.sin(time * P.swf * 0.8 + i) + 0.1 * charge;
+      h.body.rotation.z = -lean * (lx / hl) + P.sway * Math.sin(time * P.swf + i * 1.9) + gl;
+      // attraction vector for pedestal particles toward the gauntlet (body-local, horizontal)
+      h.ax = (lx / hl) * 0.3; h.az = (lz / hl) * 0.3;
+
+      // ---- eye: pupils track the target; excitement widens them ----
+      if (h.eye) {
+        const exc = 1 + 0.5 * prox + 0.8 * sel + 0.4 * charge;
+        h.eye.rotation.y = Math.max(-0.7, Math.min(0.7, Math.atan2(lx, lz))) * 0.5 * h.look;
+        h.eyeRing.scale.setScalar((h.ai ? (i % 4 === 1 ? 0.045 : 0.03) : 0.03) * (1 + 0.15 * sel * Math.sin(time * 14)) * (1 + 0.1 * prox));
+        for (let k = 0; k < h.pupils.length; k++) {
+          const p = h.pupils[k];
+          p.m.position.set(p.ox + Math.max(-1, Math.min(1, lx * 1.4)) * 0.016,
+                           Math.max(-1, Math.min(1, ly * 1.4)) * 0.014, 0.004);
+          const bs = i % 4 === 2 ? 1 : exc;
+          p.m.scale.x = (i % 4 === 2 ? 0.0075 : (i % 4 === 1 ? 0.009 : (i % 4 === 3 ? 0.0115 : 0.0105))) * (i % 4 === 2 ? 1 + 0.3 * prox : bs);
+        }
+      }
+
+      // ---- pedestal particles (rise; pulled toward the gauntlet on fist; burst on snap) ----
+      const st = h.pSt, pp = h.pPos;
+      const rise = 0.7 + act * 1.6 + burst * 5 + charge * 1.5 + prox;
+      for (let k = 0; k < PCOUNT; k++) {
+        const o = k * 4;
+        let y = st[o + 2] + st[o + 3] * dt * rise;
+        if (y > 0.42) {
+          y = -0.2; st[o + 1] = 0.03 + Math.random() * 0.11;
+          st[o] = Math.random() * TAU; st[o + 3] = 0.05 + Math.random() * 0.1;
+        }
+        st[o + 2] = y;
+        const a = st[o] + dt * (0.6 + act * 1.5 + charge * 2) * ((k & 1) ? -1 : 1);
+        st[o] = a;
+        const tt = (y + 0.2) / 0.62;
+        const r = st[o + 1] * (1 + burst * 1.4) * (1 - 0.7 * charge * tt);
+        const pull = charge * tt * tt;
+        pp[k * 3] = Math.cos(a) * r + h.ax * pull;
+        pp[k * 3 + 1] = y;
+        pp[k * 3 + 2] = Math.sin(a) * r + h.az * pull;
+      }
+      h.pPoints.geometry.attributes.position.needsUpdate = true;
+
+      // ---- snap shockwave ----
+      if (burst > 0.01) {
+        h.shock.visible = true;
+        const q = 1 - burst;
+        h.shock.scale.setScalar(0.15 + q * 2.4);
+        h.shock.material.opacity = burst * burst * 0.9;
+      } else if (h.shock.visible) h.shock.visible = false;
+
+      // ---- beam to the pulled-out core ----
+      h.beamAmt += ((out ? 1 : 0) - h.beamAmt) * (1 - Math.exp(-5 * dt));
+      const ba = h.beamAmt;
+      if (ba > 0.01) {
+        h.beamPts.visible = h.beamLine.visible = true;
+        c.group.getWorldPosition(coreW);
+        const hx = h.head.x, hy = h.head.y - 0.03 * sc, hz = h.head.z;
+        const bx = coreW.x - hx, by2 = coreW.y - hy, bz = coreW.z - hz;
+        const len = Math.sqrt(bx * bx + by2 * by2 + bz * bz);
+        const amp = Math.min(0.02, 0.006 + len * 0.012);
+        const arc = Math.min(0.12, len * 0.08);
+        const bp = h.beamP;
+        for (let k = 0; k < NB; k++) {
+          let s = (k / NB + time * (0.5 + 0.3 * flash)) % 1;
+          const env = Math.sin(Math.PI * s);
+          const w = Math.sin(s * 14 - time * 9 + k * 1.7) * amp * env;
+          bp[k * 3] = hx + bx * s + w;
+          bp[k * 3 + 1] = hy + by2 * s + arc * env + Math.cos(s * 11 - time * 7 + k) * amp * 0.6 * env;
+          bp[k * 3 + 2] = hz + bz * s + Math.cos(s * 14 - time * 9 + k * 1.7) * amp * env;
+        }
+        const lp = h.beamL;
+        for (let k = 0; k < NL; k++) {
+          const s = k / (NL - 1);
+          const env = Math.sin(Math.PI * s);
+          const w = Math.sin(s * 9 - time * 6) * amp * 0.5 * env;
+          lp[k * 3] = hx + bx * s + w;
+          lp[k * 3 + 1] = hy + by2 * s + arc * env;
+          lp[k * 3 + 2] = hz + bz * s - w;
+        }
+        h.beamPts.geometry.attributes.position.needsUpdate = true;
+        h.beamLine.geometry.attributes.position.needsUpdate = true;
+        h.beamPts.material.opacity = Math.min(1, ba * (0.75 + 0.25 * Math.sin(time * 20 + i)));
+        h.beamLine.material.opacity = ba * (0.35 + 0.15 * Math.sin(time * 13 + i));
+      } else if (h.beamPts.visible) {
+        h.beamPts.visible = h.beamLine.visible = false;
+      }
+
+      // ---- label ----
       const lab = h.label;
       lab.position.y = -0.1 - 0.2 * sc;
-      lab.scale.setScalar(0.75 + 0.35 * act + 0.1 * surge);
-      lab.material.opacity = Math.min(1, 0.3 + 0.7 * act + 0.5 * flash + 0.6 * surge);
-      tmpColor.copy(h.color).lerp(WHITE, Math.min(1, act * 0.5 + flash * 0.4 + surge * 0.5));
+      const pulse = sel * (0.5 + 0.5 * Math.sin(time * 11));
+      lab.scale.setScalar((0.75 + 0.35 * act + 0.1 * surge + 0.12 * sel + 0.15 * pulse) * (wakeMul > 0 ? 1 : 0.001));
+      lab.material.opacity = Math.min(1, (0.3 + 0.7 * act + 0.5 * flash + 0.6 * surge + 0.5 * sel + 0.4 * pulse + 0.3 * prox) * wakeMul);
+      tmpColor.copy(h.color).lerp(WHITE, Math.min(1, act * 0.5 + flash * 0.4 + surge * 0.5 + sel * 0.6 + h.flare * 0.5));
       lab.material.color.copy(tmpColor);
     }
   }
@@ -616,5 +982,25 @@ export function createCores(scene, gauntlet, otherHand, AIS, audio) {
     if (!silent) play('surge', { all: true });
   }
 
-  return { update, triggerAll, cores, holograms: holos };
+  // gauntlet-driven events: 'equip' | 'fist' ({closed}) | 'snap'
+  function react(name, opts) {
+    if (name === 'equip') {
+      for (let i = 0; i < holos.length; i++) {
+        holos[i].wakeT = -i * 0.25 - 0.001; // <0 => hidden until its turn
+        holos[i].waking = true;
+        holos[i].woke = false;
+        holos[i].flare = 0;
+      }
+    } else if (name === 'fist') {
+      fistTarget = (opts && opts.closed) ? 1 : 0;
+      if (!fistTarget) { // release: small pop
+        for (let i = 0; i < holos.length; i++) { holos[i].burst = Math.max(holos[i].burst, 0.35); cores[i].flash = Math.max(cores[i].flash, 0.5); }
+      }
+    } else if (name === 'snap') {
+      surge = 1;
+      for (let i = 0; i < holos.length; i++) { holos[i].burst = 1; cores[i].flash = 1.2; }
+    }
+  }
+
+  return { update, triggerAll, react, cores, holograms: holos };
 }

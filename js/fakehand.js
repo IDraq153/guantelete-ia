@@ -36,7 +36,7 @@ export function createFakeHand(scene) {
     }
   }
 
-  let snapT = -1;
+  let snapT = -1, fistOn = false;
   function pose(time) {
     joints.wrist.position.set(0, 0, 0);
     joints.wrist.quaternion.identity();
@@ -44,6 +44,7 @@ export function createFakeHand(scene) {
     FINGERS.forEach(([f, x, L], fi) => {
       let curl = 0.12 + 0.06 * Math.sin(time * 1.3 + fi * 0.7);
       if (snapping && f === 'middle-finger') curl = 0.9;
+      if (fistOn) curl = 1.35;
       p.set(x, 0, -0.015);
       d.set((x) * 0.25, 0, -1).normalize();
       let ang = 0;
@@ -64,5 +65,5 @@ export function createFakeHand(scene) {
     }
     orient(chain);
   }
-  return { root, joints, update(dt, time) { pose(time); }, snap(time) { snapT = time; } };
+  return { root, joints, update(dt, time) { pose(time); }, snap(time) { snapT = time; }, setFist(v) { fistOn = v; }, setTracked(v) { for (const k in joints) joints[k].visible = v; } };
 }

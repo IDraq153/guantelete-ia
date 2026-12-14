@@ -7,6 +7,7 @@ import { createFakeHand } from './fakehand.js';
 import { createGauntlet } from './gauntlet.js';
 import { createCores } from './cores.js';
 import { createSnap, createSnapEffect } from './snap.js';
+import { createLightning, createGauntletStorm, createFistDetector, createEquipDetector } from './lightning.js';
 
 const status = document.getElementById('status');
 const btn = document.getElementById('enter');
@@ -46,7 +47,16 @@ const otherHand = { get joints() { return rightSrc.joints || {}; } };
 
 const audio = createAudio();
 const gauntlet = createGauntlet(scene, gauntletHand, AIS);
-const cores = createCores(scene, gauntlet, otherHand, AIS, audio);
+const cores = createCores(scene, gauntlet, otherHand, AIS, audio, gauntletHand);
+const lightning = createLightning(scene);
+const storm = createGauntletStorm(lightning, gauntlet, gauntletHand);
+const fistDet = createFistDetector(gauntletHand, c => {
+  storm.fist(c); cores.react('fist', { closed: c });
+  audio.play(c ? 'thunder' : 'crackle');
+});
+const equipDet = createEquipDetector(gauntlet, () => {
+  storm.equip(); cores.react('equip'); audio.play('thunder', { big: true });
+});
 const effect = createSnapEffect(scene);
 const wristPos = new THREE.Vector3();
 function doSnap() {
@@ -54,6 +64,7 @@ function doSnap() {
   if (w) w.getWorldPosition(wristPos); else wristPos.set(0, 1.2, -0.4);
   effect.trigger(wristPos);
   cores.triggerAll(true);
+  cores.react('snap');
   audio.play('surge');
 }
 const snap = createSnap(gauntletHand, doSnap);
@@ -72,16 +83,20 @@ for (let i = 0; i < 2; i++) {
   });
 }
 
+let fistDown = false;
 addEventListener('keydown', e => {
-  if (e.key === 's' || e.key === 'S') { audio.unlock(); fake.snap(clock.elapsedTime); doSnap(); }
+  const k = e.key.toLowerCase();
+  if (k === 's') { audio.unlock(); fake.snap(clock.elapsedTime); doSnap(); }
+  if (k === 'f') { audio.unlock(); fistDown = !fistDown; fake.setFist(fistDown); }
+  if (k === 'e') { audio.unlock(); fake.setTracked(false); setTimeout(() => fake.setTracked(true), 900); }
 });
 renderer.domElement.addEventListener('pointerdown', () => audio.unlock());
 
 // Botón de entrada AR
 async function setupButton() {
-  if (!navigator.xr) { status.textContent = 'Este navegador no tiene WebXR. Ábrelo en el navegador del Quest. Vista previa activa (tecla S = chasquido).'; return; }
+  if (!navigator.xr) { status.textContent = 'Este navegador no tiene WebXR. Ábrelo en el navegador del Quest. Vista previa: S = chasquido, F = puño, E = ponerse el guantelete.'; return; }
   const ok = await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
-  if (!ok) { status.textContent = 'Realidad mixta no disponible aquí. Ábrelo en el navegador del Quest. Vista previa activa (tecla S = chasquido).'; return; }
+  if (!ok) { status.textContent = 'Realidad mixta no disponible aquí. Ábrelo en el navegador del Quest. Vista previa: S = chasquido, F = puño, E = ponerse el guantelete.'; return; }
   btn.hidden = false;
   status.textContent = 'Listo. Pulsa el botón y pon tus manos frente a ti (sin mandos).';
   btn.onclick = async () => {
@@ -118,6 +133,10 @@ renderer.setAnimationLoop(() => {
   if (!inXR) fake.update(dt, t);
   gauntlet.update(dt, t);
   snap.update(dt, t);
+  fistDet.update(dt, t);
+  equipDet.update(dt, t);
+  storm.update(dt, t);
+  lightning.update(dt, t);
   const cam = inXR ? renderer.xr.getCamera() : camera;
   cores.update(dt, t, cam);
   effect.update(dt, t);

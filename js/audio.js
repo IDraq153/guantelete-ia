@@ -45,6 +45,19 @@ export function createAudio() {
           const now = ctx.currentTime; if (now - lastHum < 0.3) return; lastHum = now;
           tone('sine', 140 * p, 150 * p, 0.6, 0.08); break;
         }
+        case 'thunder': {
+          const big = !!opts.big;
+          noise(0.08, 0.9, 6000, 2000);                 // chasquido inicial
+          noise(big ? 3.2 : 1.8, big ? 0.9 : 0.6, 900, 60);   // retumbo
+          noise(big ? 2.6 : 1.4, 0.5, 300, 40);
+          tone('sine', big ? 55 : 70, 28, big ? 2.5 : 1.4, 0.6);
+          if (big) noise(0.1, 0.7, 5000, 1500), setTimeout(() => ctx && noise(2.0, 0.5, 700, 50), 350);
+          break;
+        }
+        case 'crackle':
+          for (let i = 0; i < 5; i++) tone('square', 1800 + Math.random() * 2400, 300, 0.04, 0.08, i * 0.035 + Math.random() * 0.02);
+          noise(0.25, 0.3, 4000, 1200);
+          break;
         case 'surge':
           noise(1.2, 0.5, 200, 4000);
           [261, 329, 392, 523].forEach((f, i) => tone('sawtooth', f, f * 1.01, 1.4, 0.06, i * 0.05));
